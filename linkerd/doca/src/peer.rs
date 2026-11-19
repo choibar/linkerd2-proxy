@@ -149,6 +149,7 @@ struct Entry {
     fin_pending: bool,
 }
 pub(crate) struct PeerDriver {
+    node: Option<crate::node_pool::NativeNodeDriver>,
     worker: *mut c_void,
     connections: *mut c_void,
     id: usize,
@@ -168,14 +169,16 @@ impl PeerDriver {
         let connections = peer_node_connections(worker);
         let (tx, requests) = mpsc::channel(64);
         let wake = Arc::new(Notify::new());
-        requesters().lock().unwrap().insert(
+        let node = crate::node_pool::NativeNodeDriver::new(worker,id,wake.clone());
+        if !connections.is_null() { requesters().lock().unwrap().insert(
             id,
             Requester {
                 tx,
                 wake: wake.clone(),
             },
-        );
+        ); }
         Some(Self {
+            node,
             worker,
             connections,
             id,
@@ -257,6 +260,10 @@ impl PeerDriver {
         unsafe { peer_connection_detach(self.connections, token) == 1 }
     }
     pub(crate) fn progress(&mut self) -> io::Result<()> {
+        if let Some(node) = self.node.as_mut() {
+            if unsafe { peer_node_worker_progress(self.worker) } < 0 { return Err(unavailable()); }
+            return node.progress();
+        }
         while let Ok(request) = self.requests.try_recv() {
             if request.reply.is_closed() {
                 continue;

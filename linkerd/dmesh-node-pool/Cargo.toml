@@ -10,7 +10,7 @@ base64 = "0.22"
 http = { workspace = true }
 bytes = { workspace = true }
 h2 = { workspace = true }
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "io-util", "sync", "time"] }

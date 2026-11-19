@@ -12,7 +12,7 @@ pub use self::h2::{H2Permit, Settings};
 
 use http::request::Parts;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     sync::{
@@ -204,6 +204,7 @@ pub struct Lane {
     phase: Phase,
     highest_stream: u32,
     h2_claimed: bool,
+    h2_ready: Arc<AtomicBool>,
     entries: HashMap<u32, Entry>,
     by_pod: HashMap<PodUid, usize>,
     rpc_cap: NonZeroUsize,
@@ -231,13 +232,17 @@ impl Lane {
             return Err(Error::DuplicateLane);
         }
         self.h2_claimed = true;
-        Ok(H2Permit::new(self.instance, self.contract.role))
+        Ok(H2Permit::new(
+            self.instance,
+            self.contract.role,
+            self.h2_ready.clone(),
+        ))
     }
 
     /// Call only after carrier protection/bootstrap and the single H2's
     /// preface/SETTINGS/ACK barrier. No request path calls this implicitly.
     pub fn ready(&mut self) -> Result<(), Error> {
-        if self.phase != Phase::Preparing || !self.h2_claimed {
+        if self.phase != Phase::Preparing || !self.h2_ready.load(Ordering::Acquire) {
             return Err(Error::NotReady);
         }
         self.phase = Phase::Ready;
@@ -438,6 +443,7 @@ pub struct Pool {
     pod_cap: NonZeroUsize,
     lanes: HashMap<Arc<str>, Lane>,
     identity: Option<(Arc<str>, Arc<str>, NonZeroU16)>,
+    required: Option<HashSet<Arc<str>>>,
 }
 impl Pool {
     pub fn new(
@@ -456,12 +462,20 @@ impl Pool {
             pod_cap,
             lanes: HashMap::new(),
             identity: None,
+            required: None,
         })
     }
     /// Control-plane operation, never lazy-created by an RPC. Instance IDs
     /// increase across lane replacement so stale async tickets cannot match.
     pub fn prepare(&mut self, negotiated: Negotiated) -> Result<&mut Lane, Error> {
         let contract = negotiated.0;
+        if self
+            .required
+            .as_ref()
+            .is_some_and(|required| !required.contains(&contract.peer_node))
+        {
+            return Err(Error::Contract);
+        }
         if contract.owner != self.owner {
             return Err(Error::Owner);
         }
@@ -495,6 +509,7 @@ impl Pool {
                 phase: Phase::Preparing,
                 highest_stream: 0,
                 h2_claimed: false,
+                h2_ready: Arc::new(AtomicBool::new(false)),
                 entries: HashMap::new(),
                 by_pod: HashMap::new(),
                 rpc_cap: self.rpc_cap,
@@ -505,6 +520,35 @@ impl Pool {
     }
     pub fn lane(&mut self, peer: &str) -> Result<&mut Lane, Error> {
         self.lanes.get_mut(peer).ok_or(Error::NotReady)
+    }
+
+    /// Configure the deployment's entire required set before preparation.
+    /// An unknown/unprepared required peer continues to hold readiness false.
+    pub fn require_peers(
+        &mut self,
+        peers: impl IntoIterator<Item = Arc<str>>,
+    ) -> Result<(), Error> {
+        if self.required.is_some() || !self.lanes.is_empty() {
+            return Err(Error::Contract);
+        }
+        let mut required = HashSet::new();
+        for peer in peers {
+            if peer.is_empty() || !required.insert(peer) || required.len() > self.max_peers.get() {
+                return Err(Error::Contract);
+            }
+        }
+        self.required = Some(required);
+        Ok(())
+    }
+
+    pub fn transport_ready(&self) -> bool {
+        self.required.as_ref().is_some_and(|required| {
+            required.iter().all(|peer| {
+                self.lanes
+                    .get(peer)
+                    .is_some_and(|lane| lane.phase == Phase::Ready)
+            })
+        })
     }
     pub fn len(&self) -> usize {
         self.lanes.len()

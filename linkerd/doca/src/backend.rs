@@ -143,6 +143,10 @@ struct Candidate {
     draining: bool,
     retired: bool,
     live: Arc<AtomicBool>,
+    registration: Option<(
+        dmesh_node_pool::wire::PodUid,
+        dmesh_node_pool::RegistrationId,
+    )>,
 }
 #[derive(Default)]
 struct Replica {
@@ -216,6 +220,25 @@ pub fn route_signal(addr: SocketAddr, route: Route) -> Arc<AtomicBool> {
         .map(|c| c.live.clone())
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
 }
+
+pub fn route_registration_matches(
+    addr: SocketAddr,
+    route: Route,
+    registration: &dmesh_node_pool::LocalRegistration,
+) -> bool {
+    reg()
+        .lock()
+        .unwrap()
+        .get(&(route.worker, addr))
+        .and_then(|r| {
+            r.candidates
+                .iter()
+                .find(|candidate| candidate.route == route)
+        })
+        .is_some_and(|candidate| {
+            candidate.registration == Some((registration.uid, registration.id))
+        })
+}
 /// Owner service must be dropped before releasing its lease. A replacement
 /// requires both physical retirement and release of the old HTTP/2 owner.
 pub fn release_route(addr: SocketAddr, route: Route) {
@@ -287,6 +310,20 @@ pub fn publish(owner: usize, slot: usize, addr: SocketAddr, io: DmeshIo) {
     publish_on_worker(owner, slot, 0, addr, io);
 }
 pub fn publish_on_worker(owner: usize, slot: usize, worker: usize, addr: SocketAddr, io: DmeshIo) {
+    publish_with_origin_on_worker(owner, slot, worker, addr, None, io);
+}
+
+/// Retain the paired-host registration stamp for node-H2 backend admission.
+/// Missing/unverified origins continue to work for existing local transports,
+/// but cannot satisfy a node-H2 RPC's pinned destination registration.
+pub fn publish_with_origin_on_worker(
+    owner: usize,
+    slot: usize,
+    worker: usize,
+    addr: SocketAddr,
+    origin: Option<crate::PeerOrigin>,
+    io: DmeshIo,
+) {
     static EPOCH: AtomicUsize = AtomicUsize::new(1);
     let route = Route {
         owner,
@@ -310,6 +347,16 @@ pub fn publish_on_worker(owner: usize, slot: usize, worker: usize, addr: SocketA
         draining: false,
         retired: false,
         live: Arc::new(AtomicBool::new(true)),
+        registration: origin.and_then(|origin| {
+            Some((
+                origin.pod_uid.parse().ok()?,
+                dmesh_node_pool::RegistrationId {
+                    session: origin.session_id.try_into().ok()?,
+                    epoch: origin.session_epoch.try_into().ok()?,
+                    generation: origin.generation.try_into().ok()?,
+                },
+            ))
+        }),
     });
     refresh(worker, addr, r);
 }

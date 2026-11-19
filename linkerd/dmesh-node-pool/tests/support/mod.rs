@@ -56,7 +56,44 @@ pub fn pool(rpcs: usize, per_pod: usize) -> Pool {
     .unwrap()
 }
 pub fn ready(lane: &mut Lane) {
-    let _handshake = lane.claim_h2().unwrap(); // State-only fixture; the H2 test runs the real handshake.
+    let permit = lane.claim_h2().unwrap();
+    let mut remote = Pool::new(
+        lane.contract().owner,
+        2.try_into().unwrap(),
+        4.try_into().unwrap(),
+        4.try_into().unwrap(),
+    )
+    .unwrap();
+    let other = remote
+        .prepare(negotiated(peer(lane.contract())))
+        .unwrap()
+        .claim_h2()
+        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (a, b) = tokio::io::duplex(4096);
+            match lane.contract().role {
+                Role::Server => {
+                    let (a, b) = tokio::join!(
+                        permit.server(a, Default::default()),
+                        other.client(b, Default::default())
+                    );
+                    let _a = a.unwrap();
+                    let _b = b.unwrap();
+                }
+                Role::Client => {
+                    let (a, b) = tokio::join!(
+                        permit.client(a, Default::default()),
+                        other.server(b, Default::default())
+                    );
+                    let _a = a.unwrap();
+                    let _b = b.unwrap();
+                }
+            }
+        });
     lane.ready().unwrap();
 }
 pub fn request(path: &str) -> Parts {

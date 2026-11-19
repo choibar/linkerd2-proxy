@@ -3,10 +3,16 @@
 use crate::{Error, Role};
 use bytes::Bytes;
 use std::num::NonZeroU64;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
+    pub setup_timeout: Duration,
     pub header_table_bytes: u32,
     pub header_list_bytes: u32,
     pub concurrent_streams: u32,
@@ -16,6 +22,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            setup_timeout: Duration::from_secs(30),
             header_table_bytes: 4096,
             header_list_bytes: 16 * 1024,
             concurrent_streams: 128,
@@ -26,7 +33,8 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(self) -> Result<(), Error> {
-        if self.header_list_bytes == 0
+        if self.setup_timeout.is_zero()
+            || self.header_list_bytes == 0
             || self.concurrent_streams == 0
             || self.stream_window_bytes > 0x7fff_ffff
             || self.connection_window_bytes > 0x7fff_ffff
@@ -38,16 +46,21 @@ impl Settings {
 }
 
 /// Not Clone: one lane instance has exactly one handshake attempt. The caller
-/// must keep polling the returned connection on its owner worker, wait for
-/// the deployment SETTINGS/ACK barrier, and then publish Lane::ready(). The
-/// h2 handshake future alone is not the deployment readiness barrier.
+/// keeps polling the connection on its owner worker after setup. Setup drives
+/// both initial SETTINGS/ACKs before allowing Lane::ready(). The native owner
+/// must also verify control/IPsec/carrier readiness before publishing a lane.
 pub struct H2Permit {
     instance: NonZeroU64,
     role: Role,
+    ready: Arc<AtomicBool>,
 }
 impl H2Permit {
-    pub(crate) fn new(instance: NonZeroU64, role: Role) -> Self {
-        Self { instance, role }
+    pub(crate) fn new(instance: NonZeroU64, role: Role, ready: Arc<AtomicBool>) -> Self {
+        Self {
+            instance,
+            role,
+            ready,
+        }
     }
     pub fn instance(&self) -> NonZeroU64 {
         self.instance
@@ -71,16 +84,24 @@ impl H2Permit {
         if self.role != Role::Client {
             return Err(Error::Direction.into());
         }
-        Ok(h2::client::Builder::new()
-            .enable_push(false)
-            .header_table_size(settings.header_table_bytes)
-            .max_header_list_size(settings.header_list_bytes)
-            .max_concurrent_streams(settings.concurrent_streams)
-            .initial_max_send_streams(settings.concurrent_streams as usize)
-            .initial_window_size(settings.stream_window_bytes)
-            .initial_connection_window_size(settings.connection_window_bytes)
-            .handshake(io)
-            .await?)
+        let result = tokio::time::timeout(settings.setup_timeout, async {
+            let (sender, mut connection) = h2::client::Builder::new()
+                .enable_push(false)
+                .header_table_size(settings.header_table_bytes)
+                .max_header_list_size(settings.header_list_bytes)
+                .max_concurrent_streams(settings.concurrent_streams)
+                .initial_max_send_streams(settings.concurrent_streams as usize)
+                .initial_window_size(settings.stream_window_bytes)
+                .initial_connection_window_size(settings.connection_window_bytes)
+                .handshake(io)
+                .await?;
+            std::future::poll_fn(|cx| connection.poll_initial_settings(cx)).await?;
+            Ok::<_, h2::Error>((sender, connection))
+        })
+        .await
+        .map_err(|_| setup_timed_out())??;
+        self.ready.store(true, Ordering::Release);
+        Ok(result)
     }
 
     pub async fn server<T>(
@@ -95,13 +116,28 @@ impl H2Permit {
         if self.role != Role::Server {
             return Err(Error::Direction.into());
         }
-        Ok(h2::server::Builder::new()
-            .header_table_size(settings.header_table_bytes)
-            .max_header_list_size(settings.header_list_bytes)
-            .max_concurrent_streams(settings.concurrent_streams)
-            .initial_window_size(settings.stream_window_bytes)
-            .initial_connection_window_size(settings.connection_window_bytes)
-            .handshake(io)
-            .await?)
+        let connection = tokio::time::timeout(settings.setup_timeout, async {
+            let mut connection = h2::server::Builder::new()
+                .header_table_size(settings.header_table_bytes)
+                .max_header_list_size(settings.header_list_bytes)
+                .max_concurrent_streams(settings.concurrent_streams)
+                .initial_window_size(settings.stream_window_bytes)
+                .initial_connection_window_size(settings.connection_window_bytes)
+                .handshake(io)
+                .await?;
+            std::future::poll_fn(|cx| connection.poll_initial_settings(cx)).await?;
+            Ok::<_, h2::Error>(connection)
+        })
+        .await
+        .map_err(|_| setup_timed_out())??;
+        self.ready.store(true, Ordering::Release);
+        Ok(connection)
     }
+}
+
+fn setup_timed_out() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "node-H2 SETTINGS prewarm timed out",
+    )
 }

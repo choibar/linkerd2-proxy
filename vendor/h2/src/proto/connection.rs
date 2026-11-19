@@ -260,6 +260,37 @@ where
         self.inner.ping_pong.take_user_pings()
     }
 
+    /// Drive the connection without opening/accepting an application stream.
+    /// Both initial SETTINGS must be processed and our ACK flushed to I/O.
+    pub(crate) fn poll_initial_settings(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+        match self.poll(cx) {
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "H2 closed during SETTINGS prewarm",
+                )
+                .into()));
+            }
+            Poll::Pending => {}
+        }
+        if !matches!(self.inner.state, State::Open)
+            || self.inner.error.is_some()
+            || self.inner.go_away.should_close_on_idle()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "H2 stopped during SETTINGS prewarm",
+            )
+            .into()));
+        }
+        if !self.inner.settings.initial_exchange_complete() {
+            return Poll::Pending;
+        }
+        ready!(self.codec.flush(cx))?;
+        Poll::Ready(Ok(()))
+    }
+
     /// Advances the internal state of the connection.
     pub fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
         // XXX(eliza): cloning the span is unfortunately necessary here in

@@ -28,6 +28,12 @@ enum Local {
 }
 
 impl Settings {
+    pub(crate) fn initial_exchange_complete(&self) -> bool {
+        self.has_received_remote_initial_settings
+            && self.remote.is_none()
+            && matches!(self.local, Local::Synced)
+    }
+
     pub(crate) fn new(local: frame::Settings) -> Self {
         Settings {
             // We assume the initial local SETTINGS were flushed during

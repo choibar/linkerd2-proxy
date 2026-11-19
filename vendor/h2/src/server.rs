@@ -521,6 +521,12 @@ where
         self.connection.poll(cx).map_err(Into::into)
     }
 
+    /// Drive the initial SETTINGS/ACK exchange without accepting a request.
+    /// Ready also means our ACK has been flushed to the byte carrier.
+    pub fn poll_initial_settings(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
+        self.connection.poll_initial_settings(cx).map_err(Into::into)
+    }
+
     /// Sets the connection to a GOAWAY state.
     ///
     /// Does not terminate the connection. Must continue being polled to close

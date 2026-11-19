@@ -9,6 +9,10 @@ description = "Small DOCA initialization wrapper for linkerd2-proxy"
 
 [dependencies]
 dmesh-routing = { path = "../dmesh-routing" }
+dmesh-node-pool = { path = "../dmesh-node-pool" }
+bytes = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
 libc = "0.2"
 tracing = { workspace = true }
 async-trait = "0.1"

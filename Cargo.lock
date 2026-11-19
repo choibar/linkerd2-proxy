@@ -684,8 +684,12 @@ name = "dmesh-doca"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "cc",
+ "dmesh-node-pool",
  "dmesh-routing",
+ "h2",
+ "http",
  "libc",
  "linkerd-io",
  "pkg-config",

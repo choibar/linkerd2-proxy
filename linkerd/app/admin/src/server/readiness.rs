@@ -1,8 +1,10 @@
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+static TRANSPORT_CHECK: OnceLock<fn() -> bool> = OnceLock::new();
 
 /// Tracks the processes's readiness to serve traffic.
 ///
-/// Once `is_ready()` returns true, it will never return false.
+/// Startup latches are monotonic; an optional transport check may revoke readiness.
 #[derive(Clone, Debug)]
 pub struct Readiness(Weak<()>);
 
@@ -11,13 +13,17 @@ pub struct Readiness(Weak<()>);
 pub struct Latch(#[allow(dead_code)] Arc<()>);
 
 impl Readiness {
+    /// Install the process's transport readiness check before starting admin.
+    pub fn set_transport_check(check: fn() -> bool) {
+        let _ = TRANSPORT_CHECK.set(check);
+    }
     pub fn new() -> (Readiness, Latch) {
         let r = Arc::new(());
         (Readiness(Arc::downgrade(&r)), Latch(r))
     }
 
     pub fn is_ready(&self) -> bool {
-        self.0.upgrade().is_none()
+        self.0.upgrade().is_none() && TRANSPORT_CHECK.get().is_none_or(|check| check())
     }
 }
 

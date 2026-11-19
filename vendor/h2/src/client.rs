@@ -1437,6 +1437,12 @@ where
         self.inner.take_user_pings().map(PingPong::new)
     }
 
+    /// Drive the initial SETTINGS/ACK exchange without submitting a request.
+    /// Ready also means our ACK has been flushed to the byte carrier.
+    pub fn poll_initial_settings(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
+        self.inner.poll_initial_settings(cx).map_err(Into::into)
+    }
+
     /// Returns the maximum number of concurrent streams that may be initiated
     /// by this client.
     ///

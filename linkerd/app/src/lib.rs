@@ -138,6 +138,10 @@ impl Config {
     {
         let worker_metrics = self.worker_scope == metrics::WorkerScope::Private;
         let worker_reports = metrics::legacy::Aggregate::default();
+        #[cfg(feature = "doca")]
+        if std::env::var("DPUMESH_PEER_POOL").as_deref()==Ok("node-h2") {
+            admin::Readiness::set_transport_check(dmesh_doca::node_pool::transport_ready);
+        }
         let Config {
             admin,
             dns,

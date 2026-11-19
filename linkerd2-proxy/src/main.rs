@@ -223,7 +223,7 @@ fn main() {
         }
 
         // Sharded mode: one pinned thread + current_thread runtime per worker.
-        // Select distinct online CPUs inside the launch affinity, highest first.
+        // Select distinct online CPUs inside the launch affinity, lowest first.
         #[cfg(feature = "doca")]
         let flow_instr = std::env::var("DMESH_FLOW_INSTR").map_or(true, |v| v != "0");
         #[cfg(feature = "doca")]

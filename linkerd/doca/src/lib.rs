@@ -24,6 +24,9 @@ pub use io::{dmesh_io_pair, DmeshIo, DmeshIoHandle};
 /// here instead of dialing TCP. One active flow per (worker, replica address);
 /// the worker-local pool shares its long-lived H2 connection across clients.
 pub mod backend;
+pub mod node_backend;
+pub mod node_pool;
+mod node_pool_fixture;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -300,7 +303,7 @@ unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
-/// CPUs currently allowed for this thread, in descending order. Respect taskset
+/// CPUs currently allowed for this thread, in ascending order. Respect taskset
 /// and offline CPUs when assigning one sharded runtime per core.
 pub fn allowed_worker_cores() -> std::io::Result<Vec<usize>> {
     unsafe {
@@ -309,7 +312,6 @@ pub fn allowed_worker_cores() -> std::io::Result<Vec<usize>> {
             return Err(std::io::Error::last_os_error());
         }
         Ok((0..libc::CPU_SETSIZE as usize)
-            .rev()
             .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
             .collect())
     }

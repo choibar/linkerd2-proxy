@@ -253,11 +253,12 @@ pub async fn serve<N>(
                     let addr = SocketAddr::V4(flow.dst);
                     info!(slot, %addr, "dmesh backend channel ready");
                     backend_slots.insert(slot, addr);
-                    dmesh_doca::backend::publish_on_worker(
+                    dmesh_doca::backend::publish_with_origin_on_worker(
                         backend_owner,
                         slot,
                         flow.location.worker as usize,
                         addr,
+                        flow.origin.clone(),
                         io,
                     );
                     continue;
