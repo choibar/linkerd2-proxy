@@ -694,6 +694,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dmesh-node-pool"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "h2",
+ "http",
+ "tokio",
+]
+
+[[package]]
 name = "dmesh-router"
 version = "0.1.0"
 dependencies = [

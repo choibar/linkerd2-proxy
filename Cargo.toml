@@ -20,6 +20,7 @@ members = [
     "linkerd/distribute",
     "linkerd/doca",
     "linkerd/dmesh-routing",
+    "linkerd/dmesh-node-pool",
     "linkerd/dns/name",
     "linkerd/dns",
     "linkerd/duplex",
