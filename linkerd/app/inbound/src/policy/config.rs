@@ -38,6 +38,7 @@ impl Config {
         client: C,
         backoff: ExponentialBackoff,
         limits: ReceiveLimits,
+        strict: bool,
     ) -> impl GetPolicy + Clone + Send + Sync + 'static
     where
         C: tonic::client::GrpcService<tonic::body::Body, Error = Error>,
@@ -46,6 +47,7 @@ impl Config {
         C::ResponseBody: Send + 'static,
         C::Future: Send,
     {
+        let fresh = strict.then(super::freshness::Flags::default);
         match self {
             Self::Fixed {
                 default,
@@ -68,9 +70,17 @@ impl Config {
                         }) => timeout,
                         _ => Duration::from_secs(10),
                     };
-                    Api::new(workload, limits, detect_timeout, client).into_watch(backoff)
+                    Api::new(workload, limits, detect_timeout, client, fresh.clone())
+                        .into_watch(backoff)
                 };
-                Store::spawn_discover(default, cache_max_idle_age, watch, ports, opaque_ports)
+                Store::spawn_discover(
+                    default,
+                    cache_max_idle_age,
+                    watch,
+                    ports,
+                    opaque_ports,
+                    fresh,
+                )
             }
         }
     }

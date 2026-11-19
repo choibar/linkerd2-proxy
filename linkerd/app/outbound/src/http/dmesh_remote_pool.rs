@@ -89,11 +89,15 @@ where
         + Sync
         + 'static,
 {
+    let Remote(ServerAddr(address)) = target.param();
+    let managed =
+        dmesh_doca::node_pool_http::enabled() && dmesh_doca::node_pool_http::managed(address);
     svc::BoxService::new(Dispatch {
         inner,
         target,
         worker,
         require_origin,
+        managed,
         held: HashMap::new(),
     })
 }
@@ -102,6 +106,7 @@ struct Dispatch<T> {
     target: T,
     worker: usize,
     require_origin: bool,
+    managed: bool,
     held: HashMap<Option<Arc<dmesh_doca::PeerOrigin>>, Arc<Pool>>,
 }
 impl<T> Dispatch<T>
@@ -203,6 +208,39 @@ where
             .cloned();
         if self.require_origin && origin.is_none() {
             return Box::pin(async { Err(unavailable()) });
+        }
+        if dmesh_doca::node_pool_http::enabled() {
+            let Remote(ServerAddr(address)) = self.target.param();
+            let original = request
+                .extensions()
+                .get::<dmesh_doca::origin::OriginalDestination>()
+                .cloned();
+            self.managed |= dmesh_doca::node_pool_http::managed(address);
+            let source_managed = original.as_ref().is_some_and(|o| o.managed());
+            if self.managed {
+                if let Some(o) = &original {
+                    o.mark_managed();
+                }
+            }
+            if self.managed || source_managed {
+                let worker = self.worker;
+                return Box::pin(async move {
+                    let origin = origin.ok_or_else(unavailable)?;
+                    let original = original.ok_or_else(unavailable)?;
+                    dmesh_doca::node_pool_http::request(
+                        worker, original.0, address, &origin, request,
+                    )
+                    .await
+                });
+            }
+            if !matches!(self.target.param(), http::client::Params::H2(_)) {
+                let inner = self.inner.clone();
+                let target = self.target.clone();
+                return Box::pin(dmesh_doca::origin::scope(
+                    origin.as_deref().cloned(),
+                    async move { inner.new_service(target).oneshot(request).await },
+                ));
+            }
         }
         let pool = match self.pool(&origin) {
             Ok(pool) => pool,

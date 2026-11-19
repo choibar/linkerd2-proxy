@@ -13,6 +13,8 @@ dmesh-node-pool = { path = "../dmesh-node-pool" }
 bytes = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+linkerd-http-box = { path = "../http/box" }
 libc = "0.2"
 tracing = { workspace = true }
 async-trait = "0.1"

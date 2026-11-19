@@ -523,6 +523,9 @@ impl<S> FusedHttpPolicy<S> {
     }
 
     fn permit<B>(&self, req: &mut ::http::Request<B>) -> Result<()> {
+        if !self.check.policy.current() {
+            return Err(HttpInvalidPolicy("node policy watch closed").into());
+        }
         match self.check.policy.routes() {
             // An opaque or TLS server has no HTTP routes: its authorization is
             // the connection's, decided when the connection was accepted.
@@ -567,13 +570,29 @@ where
 /// status on a gRPC request.
 fn refusal<B, RspB: Default>(req: &::http::Request<B>, error: &Error) -> ::http::Response<RspB> {
     let (status, grpc, message) = if error.is::<HttpRouteUnauthorized>() {
-        (::http::StatusCode::FORBIDDEN, "7", "unauthorized request on route")
+        (
+            ::http::StatusCode::FORBIDDEN,
+            "7",
+            "unauthorized request on route",
+        )
     } else if error.is::<HttpRouteNotFound>() {
-        (::http::StatusCode::NOT_FOUND, "5", "no route found for request")
+        (
+            ::http::StatusCode::NOT_FOUND,
+            "5",
+            "no route found for request",
+        )
     } else if error.is::<super::RateLimitError>() {
-        (::http::StatusCode::TOO_MANY_REQUESTS, "8", "rate limit exceeded")
+        (
+            ::http::StatusCode::TOO_MANY_REQUESTS,
+            "8",
+            "rate limit exceeded",
+        )
     } else {
-        (::http::StatusCode::INTERNAL_SERVER_ERROR, "13", "invalid server policy")
+        (
+            ::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "13",
+            "invalid server policy",
+        )
     };
     tracing::info!(%error, %status, "Request refused by the destination's inbound policy");
     let is_grpc = req
@@ -588,7 +607,8 @@ fn refusal<B, RspB: Default>(req: &::http::Request<B>, error: &Error) -> ::http:
             .header("grpc-status", grpc)
             .header("grpc-message", message)
     } else {
-        rsp.status(status).header(::http::header::CONTENT_LENGTH, "0")
+        rsp.status(status)
+            .header(::http::header::CONTENT_LENGTH, "0")
     };
     rsp.body(RspB::default()).expect("response must be valid")
 }

@@ -9,6 +9,8 @@ pub mod dmesh;
 pub mod dst;
 pub mod env;
 pub mod identity;
+#[cfg(feature = "doca")]
+mod node_pool;
 pub mod policy;
 pub mod spire;
 pub mod tap;
@@ -88,7 +90,9 @@ pub struct App {
     start_proxy: Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
     tap: tap::Tap,
     #[cfg(feature = "doca")]
-    dmesh_outbound: std::sync::Arc<dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync>,
+    dmesh_outbound: std::sync::Arc<
+        dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync,
+    >,
     #[cfg(feature = "doca")]
     dmesh_policies: dmesh::DmeshGetPolicy,
     #[cfg(feature = "doca")]
@@ -139,7 +143,7 @@ impl Config {
         let worker_metrics = self.worker_scope == metrics::WorkerScope::Private;
         let worker_reports = metrics::legacy::Aggregate::default();
         #[cfg(feature = "doca")]
-        if std::env::var("DPUMESH_PEER_POOL").as_deref()==Ok("node-h2") {
+        if std::env::var("DPUMESH_PEER_POOL").as_deref() == Ok("node-h2") {
             admin::Readiness::set_transport_check(dmesh_doca::node_pool::transport_ready);
         }
         let Config {
@@ -265,7 +269,9 @@ impl Config {
         // destination its DMA path serves (see `dmesh::inbound_workloads_from_env`).
         #[cfg(feature = "doca")]
         let dmesh_workload_policies: std::sync::Arc<
-            dyn Fn(std::sync::Arc<str>) -> std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>
+            dyn Fn(
+                    std::sync::Arc<str>,
+                ) -> std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>
                 + Send
                 + Sync,
         > = {
@@ -274,12 +280,21 @@ impl Config {
             let backoff = policies.backoff;
             let limits = policies.limits;
             std::sync::Arc::new(move |workload| {
-                std::sync::Arc::new(inbound.build_policies(
-                    workload,
-                    client.clone(),
-                    backoff,
-                    limits,
-                ))
+                if dmesh_doca::node_pool_http::enabled() {
+                    std::sync::Arc::new(inbound.build_node_policies(
+                        workload,
+                        client.clone(),
+                        backoff,
+                        limits,
+                    ))
+                } else {
+                    std::sync::Arc::new(inbound.build_policies(
+                        workload,
+                        client.clone(),
+                        backoff,
+                        limits,
+                    ))
+                }
             })
         };
 
@@ -317,9 +332,13 @@ impl Config {
         // Second outbound instantiation over I = DmeshIo, fed by the DMA path.
         // `mk` consumes `self`, so clone the (cloneable) Outbound and policies.
         #[cfg(feature = "doca")]
-        let dmesh_outbound: std::sync::Arc<dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync> = {
-            let out=outbound.clone();
-            let profiles=dst.profiles.clone(); let policies=outbound_policies.clone(); let resolve=dst.resolve.clone();
+        let dmesh_outbound: std::sync::Arc<
+            dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync,
+        > = {
+            let out = outbound.clone();
+            let profiles = dst.profiles.clone();
+            let policies = outbound_policies.clone();
+            let resolve = dst.resolve.clone();
             let reports = worker_reports.clone();
             let retain_idle = admin.metrics_retain_idle;
             // Pools/connectors capture this stack's logical worker. Sharing
@@ -348,20 +367,36 @@ impl Config {
                 std::sync::Arc<str>,
                 std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
             >::new());
-            std::sync::Arc::new(move |dst: OrigDstAddr| {
-                match workloads.get(&dst.ip()) {
-                    Some(workload) => {
+            std::sync::Arc::new(
+                move |dst: OrigDstAddr, node_workload: Option<(String, String)>| {
+                    if let Some((uid, workload)) = node_workload {
+                        let key: std::sync::Arc<str> = format!("{uid}:{workload}").into();
+                        let mut stores = stores.lock().expect("node policy stores");
+                        if stores.len() >= 128 && !stores.contains_key(&key) {
+                            if let Some(key) = stores.keys().next().cloned() {
+                                stores.remove(&key);
+                            }
+                        }
                         let store = stores
-                            .lock()
-                            .expect("policy stores")
-                            .entry(workload.clone())
-                            .or_insert_with(|| dmesh_workload_policies(workload.clone()))
+                            .entry(key)
+                            .or_insert_with(|| dmesh_workload_policies(workload.into()))
                             .clone();
-                        inbound::policy::GetPolicy::get_policy(&store, dst)
+                        return inbound::policy::GetPolicy::get_policy(&store, dst);
                     }
-                    None => inbound::policy::GetPolicy::get_policy(&p, dst),
-                }
-            })
+                    match workloads.get(&dst.ip()) {
+                        Some(workload) => {
+                            let store = stores
+                                .lock()
+                                .expect("policy stores")
+                                .entry(workload.clone())
+                                .or_insert_with(|| dmesh_workload_policies(workload.clone()))
+                                .clone();
+                            inbound::policy::GetPolicy::get_policy(&store, dst)
+                        }
+                        None => inbound::policy::GetPolicy::get_policy(&p, dst),
+                    }
+                },
+            )
         };
 
         // The inbound role of each DMA connection's HTTP service.
@@ -502,9 +537,10 @@ impl App {
         let shutdown = self.dmesh_drain.clone().signaled();
         dmesh_doca::backend::on_worker(worker, async move {
             // Factory runs after entering the shard runtime; caches are local.
-            let outbound=outbound();
-            dmesh::serve(events,registrar,outbound,get_policy,http_wrap,shutdown).await;
-        }).instrument(info_span!("dmesh").or_current())
+            let outbound = outbound();
+            dmesh::serve(events, registrar, outbound, get_policy, http_wrap, shutdown).await;
+        })
+        .instrument(info_span!("dmesh").or_current())
     }
 
     pub fn inbound_addr(&self) -> Local<ServerAddr> {

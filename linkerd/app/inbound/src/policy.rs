@@ -1,6 +1,7 @@
 mod api;
 mod config;
 pub mod defaults;
+mod freshness;
 mod http;
 mod store;
 mod tcp;
@@ -65,6 +66,7 @@ pub enum DefaultPolicy {
 pub struct AllowPolicy {
     dst: OrigDstAddr,
     server: Cached<watch::Receiver<ServerPolicy>>,
+    fresh: Option<watch::Receiver<bool>>,
 }
 
 /// Describes an authorized non-HTTP connection.
@@ -111,11 +113,38 @@ impl From<DefaultPolicy> for ServerPolicy {
 // === impl AllowPolicy ===
 
 impl AllowPolicy {
+    pub fn http_ready(&self) -> bool {
+        self.fresh.as_ref().is_none_or(|f| *f.borrow()) && self.routes().is_some()
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.fresh.as_ref().is_none_or(|f| *f.borrow())
+    }
+    /// A grant is fixed for this RPC. Policy changes or a closed controller
+    /// stream wake and retire its response body; no caller is retargeted.
+    pub fn invalidated(mut self) -> impl std::future::Future<Output = ()> + Send {
+        self.server.borrow_and_update();
+        if let Some(f) = &mut self.fresh {
+            f.borrow_and_update();
+        }
+        async move {
+            if !self.current() {
+                return;
+            }
+            tokio::select! {
+                _=self.server.changed()=>{},
+                _=async {match &mut self.fresh {Some(f)=>{let _=f.changed().await;},None=>std::future::pending().await}}=>{},
+            }
+        }
+    }
     #[cfg(any(test, fuzzing, feature = "test-util"))]
     pub fn for_test(dst: OrigDstAddr, server: ServerPolicy) -> (Self, watch::Sender<ServerPolicy>) {
         let (tx, server) = watch::channel(server);
         let server = Cached::uncached(server);
-        let p = Self { dst, server };
+        let p = Self {
+            dst,
+            server,
+            fresh: None,
+        };
         (p, tx)
     }
 

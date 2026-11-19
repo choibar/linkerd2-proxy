@@ -140,6 +140,12 @@ where
     fn new_service(&self, target: T) -> Self::Service {
         let Remote(ServerAddr(address)) = target.param();
         let params: http::client::Params = target.param();
+        if dmesh_doca::node_pool_http::enabled() {
+            // Classify again per request, including endpoints discovered after
+            // stack construction. Local and remote managed endpoints both use
+            // UID/Service validation; external destinations retain TCP.
+            return super::dmesh_remote_pool::unclassified(self.0.clone(), target, self.1);
+        }
         if dmesh_doca::peer::is_remote(address) {
             return super::dmesh_remote_pool::new(self.0.clone(), target, self.1);
         }

@@ -7,9 +7,9 @@ use std::{
 
 mod driver;
 pub mod flowstats;
-pub mod pmu;
 pub mod origin;
 pub mod peer;
+pub mod pmu;
 pub use origin::PeerOrigin;
 mod io;
 
@@ -27,6 +27,7 @@ pub mod backend;
 pub mod node_backend;
 pub mod node_pool;
 mod node_pool_fixture;
+pub mod node_pool_http;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

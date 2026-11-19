@@ -49,6 +49,21 @@ pub struct DmeshTarget {
 }
 
 impl DmeshTarget {
+    pub(crate) fn from_node(
+        v: &dmesh_doca::node_pool_http::Verified,
+    ) -> Result<Self, linkerd_app_core::Error> {
+        let domain = std::env::var("DPUMESH_IDENTITY_TRUST_DOMAIN")
+            .unwrap_or_else(|_| "linkerd.cluster.local".into());
+        let id = identity::Id::from_str(&format!(
+            "{}.{}.serviceaccount.identity.{}",
+            v.source.service_account, v.source.namespace, domain
+        ))?;
+        Ok(Self {
+            orig_dst: OrigDstAddr(v.binding.registration.address),
+            client: Remote(ClientAddr(SocketAddr::new(v.source.ip, 0))),
+            client_id: Some(tls::ClientId(id)),
+        })
+    }
     /// Source workload identity, if the flow carried one.
     pub fn client_id(&self) -> Option<tls::ClientId> {
         self.client_id.clone()
@@ -97,8 +112,12 @@ impl From<&FlowId> for DmeshTarget {
         let client_id = if let Some(origin) = &flow.origin {
             let domain = std::env::var("DPUMESH_IDENTITY_TRUST_DOMAIN")
                 .unwrap_or_else(|_| "linkerd.cluster.local".to_string());
-            identity::Id::from_str(&format!("{}.{}.serviceaccount.identity.{}",
-                origin.service_account, origin.namespace, domain)).ok().map(tls::ClientId)
+            identity::Id::from_str(&format!(
+                "{}.{}.serviceaccount.identity.{}",
+                origin.service_account, origin.namespace, domain
+            ))
+            .ok()
+            .map(tls::ClientId)
         } else if flow.workload.is_empty() {
             None
         } else {
@@ -117,12 +136,14 @@ impl From<&FlowId> for DmeshTarget {
 /// Looks up the destination's inbound authorization policy by original
 /// destination address. A closure over the inbound policy client, so the fused
 /// authz gate can enforce it without threading a concrete `GetPolicy` type.
-pub type DmeshGetPolicy = Arc<dyn Fn(OrigDstAddr) -> AllowPolicy + Send + Sync>;
+pub type DmeshGetPolicy =
+    Arc<dyn Fn(OrigDstAddr, Option<(String, String)>) -> AllowPolicy + Send + Sync>;
 
 /// Builds the inbound role of one connection's HTTP service (access log,
 /// request authorization, local rate limit) from its target and the
 /// destination's inbound policy; see `linkerd_app_inbound::fused`.
-pub type DmeshHttpWrap = Arc<dyn Fn(&DmeshTarget, AllowPolicy) -> http::conn_wrap::Wrap + Send + Sync>;
+pub type DmeshHttpWrap =
+    Arc<dyn Fn(&DmeshTarget, AllowPolicy) -> http::conn_wrap::Wrap + Send + Sync>;
 
 /// The destinations whose inbound policy belongs to another workload than the
 /// proxy's own: `DMESH_INBOUND_WORKLOADS` names a file with one
@@ -157,7 +178,10 @@ pub fn inbound_workloads_from_env() -> std::collections::HashMap<std::net::IpAdd
             None => warn!(%line, "DMESH_INBOUND_WORKLOADS: expected '<ip> <workload>'"),
         }
     }
-    info!(destinations = map.len(), "dmesh inbound policy workloads loaded");
+    info!(
+        destinations = map.len(),
+        "dmesh inbound policy workloads loaded"
+    );
     map
 }
 
@@ -180,6 +204,16 @@ pub async fn serve<N>(
     tokio::pin!(shutdown);
     let backend_owner = dmesh_doca::backend::new_owner();
     let mut peers = dmesh_doca::peer::accept(dmesh_doca::backend::current_worker());
+    let node_mode = dmesh_doca::node_pool_http::enabled();
+    let worker = dmesh_doca::backend::current_worker();
+    let mut node_requests =
+        if node_mode && std::env::var("DPUMESH_NODE_POOL_FIXTURE").as_deref() != Ok("1") {
+            super::node_pool::install(worker, get_policy.clone(), http_wrap.clone());
+            Some(dmesh_doca::node_pool::accept(worker))
+        } else {
+            None
+        };
+    let _installed = dmesh_doca::node_pool_http::Installed(worker);
     // slot -> published backend address, so ConnClosed can unpublish it.
     let mut backend_slots: std::collections::HashMap<usize, SocketAddr> =
         std::collections::HashMap::new();
@@ -194,6 +228,10 @@ pub async fn serve<N>(
     loop {
         let ev = tokio::select! {
             _ = &mut shutdown => return,
+            Some(incoming)=async {match &mut node_requests {Some(rx)=>rx.recv().await,None=>std::future::pending().await}}=> {
+                super::node_pool::receive(worker,incoming);
+                continue;
+            },
             Some(peer) = peers.recv() => {
                 serve_flow(peer.flow, peer.io, &outbound, &get_policy, &http_wrap).await;
                 continue;
@@ -280,13 +318,17 @@ pub async fn serve<N>(
                 // updated asynchronously once discovery responds; wait briefly
                 // for the discovered policy so the decision isn't made against
                 // the default. (Bounded so a connection is never blocked long.)
-                let mut policy = get_policy(target.param());
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed())
-                        .await;
+                let mut policy = get_policy(target.param(), None);
+                if !node_mode {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        policy.changed(),
+                    )
+                    .await;
+                }
                 let tls: tls::ConditionalServerTls = target.param();
                 let client: Remote<ClientAddr> = target.param();
-                if !dmesh_connection_authorized(&policy, client, &tls) {
+                if !node_mode && !dmesh_connection_authorized(&policy, client, &tls) {
                     info!(
                         slot, src = %flow.src, dst = %flow.dst,
                         server = ?policy.server_label(),
@@ -301,22 +343,31 @@ pub async fn serve<N>(
                 let span = debug_span!("dmesh", slot, src = %flow.src, orig_dst = %flow.dst);
                 // The rest of the inbound role runs per request, around this
                 // connection's HTTP service.
-                let wrap = http_wrap(&target, policy);
-                let svc = dmesh_doca::origin::sync_scope(flow.origin.clone(), || {
-                    outbound.new_service(target)
+                let wrap = if node_mode {
+                    Arc::new(|inner| inner) as http::conn_wrap::Wrap
+                } else {
+                    http_wrap(&target, policy)
+                };
+                let svc = dmesh_doca::origin::sync_destination(SocketAddr::V4(flow.dst), || {
+                    dmesh_doca::origin::sync_scope(flow.origin.clone(), || {
+                        outbound.new_service(target)
+                    })
                 });
                 let (signal, drain) = watch::channel(false);
                 migrations.insert(slot, signal);
                 let serve = http::conn_drain::scope(
                     drain,
-                    dmesh_doca::origin::scope(
-                        flow.origin,
-                        http::conn_wrap::scope(wrap, async move {
-                            match svc.oneshot(io).await {
-                                Ok(()) => debug!("dmesh connection closed"),
-                                Err(error) => debug!(%error, "dmesh connection failed"),
-                            }
-                        }),
+                    dmesh_doca::origin::scope_destination(
+                        SocketAddr::V4(flow.dst),
+                        dmesh_doca::origin::scope(
+                            flow.origin,
+                            http::conn_wrap::scope(wrap, async move {
+                                match svc.oneshot(io).await {
+                                    Ok(()) => debug!("dmesh connection closed"),
+                                    Err(error) => debug!(%error, "dmesh connection failed"),
+                                }
+                            }),
+                        ),
                     ),
                 );
                 if http::flow_stats::enabled() {
@@ -372,7 +423,7 @@ async fn serve_flow<N>(
         warn!("verified Pod identity could not be mapped to the configured mesh trust domain");
         return;
     }
-    let mut policy = get_policy(target.param());
+    let mut policy = get_policy(target.param(), None);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed()).await;
     let tls: tls::ConditionalServerTls = target.param();
     let client: Remote<ClientAddr> = target.param();

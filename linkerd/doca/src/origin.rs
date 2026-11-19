@@ -67,6 +67,42 @@ impl WireOrigin {
 }
 
 tokio::task_local! { static CURRENT: Option<PeerOrigin>; }
+#[derive(Clone, Debug)]
+pub struct OriginalDestination(
+    pub std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+impl OriginalDestination {
+    pub fn new(address: std::net::SocketAddr) -> Self {
+        let d = Self(address, std::sync::Arc::new(false.into()));
+        let _ = d.managed();
+        d
+    }
+    pub fn mark_managed(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// The live source context remembers classification across discovery
+    /// updates. No process-global tombstone can block unrelated external TCP.
+    pub fn managed(&self) -> bool {
+        if crate::node_pool_http::enabled() && crate::node_pool_http::managed(self.0) {
+            self.mark_managed();
+        }
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+tokio::task_local! { static DESTINATION: OriginalDestination; }
+pub fn original_destination() -> Option<OriginalDestination> {
+    DESTINATION.try_with(Clone::clone).ok()
+}
+pub fn sync_destination<T>(address: std::net::SocketAddr, f: impl FnOnce() -> T) -> T {
+    DESTINATION.sync_scope(OriginalDestination::new(address), f)
+}
+pub fn scope_destination<F: std::future::Future>(
+    address: std::net::SocketAddr,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    DESTINATION.scope(OriginalDestination::new(address), future)
+}
 pub fn current() -> Option<PeerOrigin> {
     CURRENT.try_with(Clone::clone).ok().flatten()
 }

@@ -182,6 +182,8 @@ pub struct Client {
     pub contract: Contract,
     pub instance: u64,
     pub sender: h2::client::SendRequest<Bytes>,
+    pub(crate) native: NativeRef,
+    pub(crate) admission: Arc<tokio::sync::Semaphore>,
 }
 type Key = (usize, Arc<str>);
 fn clients() -> &'static Mutex<HashMap<Key, Client>> {
@@ -195,6 +197,15 @@ pub fn client(worker: usize, peer: &str) -> Option<Client> {
         .unwrap()
         .get(&(worker, peer.into()))
         .cloned()
+}
+pub(crate) fn worker_clients(worker: usize) -> Vec<Client> {
+    clients()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((w, _), _)| *w == worker)
+        .map(|(_, c)| c.clone())
+        .collect()
 }
 pub struct Incoming {
     pub(crate) native: NativeRef,
@@ -379,6 +390,8 @@ async fn prewarm(
                 contract,
                 instance: h2_instance,
                 sender,
+                native,
+                admission: Arc::new(tokio::sync::Semaphore::new(128)),
             },
         );
         tracing::info!(worker=id,peer=%key.1,instance,"native node-H2 READY");

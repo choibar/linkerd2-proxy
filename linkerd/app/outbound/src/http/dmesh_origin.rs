@@ -22,6 +22,7 @@ impl<N> NewRequestOrigin<N> {
 pub struct RequestOrigin<S> {
     inner: S,
     origin: Option<Arc<dmesh_doca::PeerOrigin>>,
+    original_destination: Option<dmesh_doca::origin::OriginalDestination>,
 }
 impl<T, N: NewService<T>> NewService<T> for NewRequestOrigin<N> {
     type Service = RequestOrigin<N::Service>;
@@ -29,6 +30,7 @@ impl<T, N: NewService<T>> NewService<T> for NewRequestOrigin<N> {
         RequestOrigin {
             inner: self.0.new_service(target),
             origin: dmesh_doca::origin::current().map(Arc::new),
+            original_destination: dmesh_doca::origin::original_destination(),
         }
     }
 }
@@ -40,8 +42,17 @@ impl<B, S: Service<http::Request<B>>> Service<http::Request<B>> for RequestOrigi
         self.inner.poll_ready(cx)
     }
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        request
+            .extensions_mut()
+            .remove::<Arc<dmesh_doca::PeerOrigin>>();
+        request
+            .extensions_mut()
+            .remove::<dmesh_doca::origin::OriginalDestination>();
         if let Some(origin) = &self.origin {
             request.extensions_mut().insert(origin.clone());
+        }
+        if let Some(destination) = &self.original_destination {
+            request.extensions_mut().insert(destination.clone());
         }
         self.inner.call(request)
     }
@@ -97,6 +108,14 @@ mod tests {
         };
         let inner = svc::ArcNewService::new(|_: ()| {
             svc::mk(|request: http::Request<()>| async move {
+                assert_eq!(
+                    request
+                        .extensions()
+                        .get::<dmesh_doca::origin::OriginalDestination>()
+                        .unwrap()
+                        .0,
+                    "10.96.0.1:8080".parse().unwrap()
+                );
                 Ok::<_, std::io::Error>(
                     request
                         .extensions()
@@ -106,12 +125,20 @@ mod tests {
                 )
             })
         });
-        let mut service = dmesh_doca::origin::sync_scope(Some(trusted.clone()), || {
-            NewRequestOrigin::new(inner).new_service(())
-        });
+        let mut service =
+            dmesh_doca::origin::sync_destination("10.96.0.1:8080".parse().unwrap(), || {
+                dmesh_doca::origin::sync_scope(Some(trusted.clone()), || {
+                    NewRequestOrigin::new(inner).new_service(())
+                })
+            });
         let mut untrusted = trusted.clone();
         untrusted.pod_uid = "wrong-pod".into();
         let mut request = http::Request::new(());
+        request
+            .extensions_mut()
+            .insert(dmesh_doca::origin::OriginalDestination::new(
+                "10.1.0.9:9090".parse().unwrap(),
+            ));
         request.extensions_mut().insert(Arc::new(untrusted));
         let got = tokio::spawn(async move {
             assert!(dmesh_doca::origin::current().is_none());
