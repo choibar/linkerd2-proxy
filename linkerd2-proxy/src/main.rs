@@ -276,7 +276,7 @@ fn main() {
                     }
                     let rt = builder.build().expect("dmesh shard runtime");
                     rt.block_on(async move {
-                        dmesh_doca::backend::register_worker(i);
+                        dmesh_doca::backend::register_shard_worker(i);
                         if taskstat {
                             tokio::spawn(taskstat::report(i));
                         }

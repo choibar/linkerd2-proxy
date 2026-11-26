@@ -127,9 +127,28 @@ struct Guard {
     native: Option<NativeRef>,
     thread: std::thread::ThreadId,
     _permit: Option<OwnedSemaphorePermit>,
+    _budget: Option<crate::node_budget::Permit>,
     revoked: std::sync::atomic::AtomicBool,
 }
 impl Guard {
+    fn admit(mut self) -> Result<Self, Error> {
+        let peer = if self.raw.outgoing == 1 {
+            &self.raw.destination.node
+        } else {
+            &self.raw.source.node
+        };
+        self._budget = Some(
+            crate::node_budget::acquire(
+                &text(peer),
+                text(&self.raw.source.uid).parse()?,
+                text(&self.raw.destination.uid).parse()?,
+            )
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "node RPC worker/peer/Pod cap")
+            })?,
+        );
+        Ok(self)
+    }
     fn active(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.revoked.load(Ordering::Acquire) {
@@ -279,14 +298,15 @@ impl Incoming {
         {
             return Err(unavailable().into());
         }
-        let guard = Arc::new(Guard {
+        let guard = Guard {
             raw,
             native: Some(self.native.clone()),
             thread: std::thread::current().id(),
             _permit: None,
+            _budget: None,
             revoked: false.into(),
-        });
-        verified(guard)
+        };
+        verified(Arc::new(guard.admit()?))
     }
 }
 struct Upload(AbortHandle);
@@ -445,6 +465,12 @@ async fn exchange(
     let (parts, body) = request.into_parts();
     let end = body.is_end_stream();
     let (response, tx) = sender.send_request(http::Request::from_parts(parts, ()), end)?;
+    let stream = tx.stream_id().as_u32();
+    if let Some(native) = &guard.native {
+        tracing::debug!(worker=guard.raw.worker,lane_slot=native.slot,lane_instance=native.instance,stream,
+            source_uid=%text(&guard.raw.source.uid),destination_uid=%text(&guard.raw.destination.uid),
+            "node RPC stream opened");
+    }
     let upload = if end {
         None
     } else {
@@ -454,6 +480,10 @@ async fn exchange(
     };
     let response = tokio::time::timeout_at(deadline, response).await??;
     guard.check()?;
+    if let Some(native) = &guard.native {
+        tracing::debug!(worker=guard.raw.worker,lane_slot=native.slot,lane_instance=native.instance,stream,
+            "node RPC response headers");
+    }
     wire::check_no_metadata(response.headers())?;
     Ok(response.map(|body| BoxBody::new(RecvBody::new(body, guard, upload))))
 }
@@ -486,13 +516,17 @@ pub async fn request(
         )
     } == 0
     {
-        let v = verified(Arc::new(Guard {
-            raw,
-            native: None,
-            thread: std::thread::current().id(),
-            _permit: None,
-            revoked: false.into(),
-        }))?;
+        let v = verified(Arc::new(
+            Guard {
+                raw,
+                native: None,
+                thread: std::thread::current().id(),
+                _permit: None,
+                _budget: None,
+                revoked: false.into(),
+            }
+            .admit()?,
+        ))?;
         // Local delivery also strips application-supplied internal fields.
         request.headers_mut().remove(wire::SOURCE);
         request.headers_mut().remove(wire::DESTINATION);
@@ -524,6 +558,7 @@ pub async fn request(
             native: Some(client.native),
             thread: std::thread::current().id(),
             _permit: None,
+            _budget: None,
             revoked: false.into(),
         };
         guard._permit = Some(
@@ -532,7 +567,7 @@ pub async fn request(
                 .try_acquire_owned()
                 .map_err(|_| unavailable())?,
         );
-        let guard = Arc::new(guard);
+        let guard = Arc::new(guard.admit()?);
         tracing::debug!(worker,peer=%client.contract.peer_node,instance=client.instance,%original,%endpoint,source_uid=%origin.pod_uid,"node RPC fixed lane");
         Metadata {
             source: workload(&guard.raw.source)?.uid,
@@ -606,6 +641,7 @@ impl HostBackends {
             native: None,
             thread: std::thread::current().id(),
             _permit: None,
+            _budget: None,
             revoked: false.into(),
         });
         let io = node_backend::connect(&v.binding, Duration::from_secs(5)).await?;
@@ -741,7 +777,11 @@ mod tests {
         .await
         .unwrap();
         assert!(frame.unwrap().is_err());
-        assert!(std::future::poll_fn(|cx|Pin::new(&mut body).poll_frame(cx)).await.is_none());
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
         assert_eq!(budget.available_permits(), 0);
         drop(body);
         assert_eq!(budget.available_permits(), 1);
@@ -763,6 +803,7 @@ mod tests {
             native: Some(native),
             thread: std::thread::current().id(),
             _permit: None,
+            _budget: None,
             revoked: false.into(),
         };
         assert!(guard.check().is_err());
@@ -772,11 +813,11 @@ mod tests {
     }
     #[test]
     fn withdrawn_managed_context_stays_closed_without_classifying_external_tcp() {
-        let source=crate::origin::OriginalDestination::new("10.96.0.1:8080".parse().unwrap());
-        let routed=source.clone();
+        let source = crate::origin::OriginalDestination::new("10.96.0.1:8080".parse().unwrap());
+        let routed = source.clone();
         source.mark_managed();
         assert!(routed.managed());
-        let external=crate::origin::OriginalDestination::new("192.0.2.1:80".parse().unwrap());
+        let external = crate::origin::OriginalDestination::new("192.0.2.1:80".parse().unwrap());
         assert!(!external.managed());
     }
 }

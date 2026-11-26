@@ -89,10 +89,31 @@ pub fn is_dma(addr: &SocketAddr) -> bool {
 }
 
 tokio::task_local! { static WORKER: usize; }
-/// Capture this when constructing a worker's stack; spawned connection tasks
-/// need not inherit task-local state because pools/connectors retain the ID.
+std::thread_local! {
+    static SHARD_WORKER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+/// Dedicated current-thread shards retain their owner across spawned tasks.
+/// Shared runtimes use the explicit task scope when constructing their stacks.
 pub fn current_worker() -> usize {
-    WORKER.try_with(|w| *w).unwrap_or(0)
+    SHARD_WORKER
+        .with(|w| w.get())
+        .unwrap_or_else(|| WORKER.try_with(|w| *w).unwrap_or(0))
+}
+/// Call once on the dedicated shard thread before spawning any driver or RPC
+/// tasks. Tokio task-local scopes are not inherited by `tokio::spawn`.
+pub fn register_shard_worker(worker: usize) {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+    SHARD_WORKER.with(|w| {
+        assert!(
+            w.get().is_none_or(|owner| owner == worker),
+            "cannot reassign a shard thread"
+        );
+        w.set(Some(worker));
+    });
+    register_worker(worker);
 }
 pub async fn on_worker<F: std::future::Future>(worker: usize, future: F) -> F::Output {
     WORKER.scope(worker, future).await
@@ -430,6 +451,42 @@ pub fn contains(addr: &SocketAddr) -> bool {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+    #[test]
+    fn spawned_tasks_keep_the_dedicated_worker() {
+        let threads: Vec<_> = [91, 92]
+            .into_iter()
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            register_shard_worker(worker);
+                            assert_eq!(current_worker(), worker);
+                            let child = tokio::spawn(async move {
+                                tokio::task::yield_now().await;
+                                assert_eq!(current_worker(), worker);
+                                // A task scope cannot impersonate another pinned shard.
+                                on_worker(0, async {
+                                    assert_eq!(current_worker(), worker);
+                                })
+                                .await;
+                                tokio::spawn(async move {
+                                    assert_eq!(current_worker(), worker);
+                                })
+                                .await
+                                .unwrap();
+                            });
+                            child.await.unwrap();
+                        });
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
     #[tokio::test]
     async fn replica_routes_are_independent_per_worker() {
         let addr = "10.251.3.1:8080".parse().unwrap();

@@ -25,6 +25,7 @@ pub use io::{dmesh_io_pair, DmeshIo, DmeshIoHandle};
 /// the worker-local pool shares its long-lived H2 connection across clients.
 pub mod backend;
 pub mod node_backend;
+mod node_budget;
 pub mod node_pool;
 mod node_pool_fixture;
 pub mod node_pool_http;

@@ -279,6 +279,9 @@ impl NativeNodeDriver {
             if rc == 0 {
                 break;
             }
+            if usize::from(info.worker) != self.id || info.worker >= info.workers {
+                return Err(failed());
+            }
             if unsafe {
                 peer_node_pool_lane_attach(self.worker as *mut _, info.slot, info.instance)
             } != 0
