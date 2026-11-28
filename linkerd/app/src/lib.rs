@@ -246,9 +246,9 @@ impl Config {
             policies.limits,
         );
 
-        // One inbound policy store per destination workload, built on first
-        // use: this proxy is the inbound enforcement point of every
-        // destination its DMA path serves (see `dmesh::inbound_workloads_from_env`).
+        // An inbound policy store for a destination's workload: this proxy is
+        // the inbound enforcement point of every destination its DMA path
+        // serves (see `dmesh::dst_pods`).
         #[cfg(feature = "doca")]
         let dmesh_workload_policies: std::sync::Arc<
             dyn Fn(std::sync::Arc<str>) -> std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>
@@ -317,34 +317,45 @@ impl Config {
         // destination's AuthorizationPolicy per connection.
         #[cfg(feature = "doca")]
         let dmesh_policies: dmesh::DmeshGetPolicy = {
-            let p = inbound_policies.clone();
+            let own = inbound_policies.clone();
             let workloads = dmesh::inbound_workloads_from_env();
-            // The policy controller keeps a pod's policy under the pod's port,
-            // not the Service port a flow dialed.
-            let pod_ports = dmesh::pod_ports(dst.profiles.clone(), dst.resolve.clone());
-            let stores = std::sync::Mutex::new(std::collections::HashMap::<
-                std::sync::Arc<str>,
-                std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
-            >::new());
+            // The policy controller keeps a pod's policy under the pod's
+            // workload and port, not under the Service a flow dialed.
+            let pods = dmesh::dst_pods(dst.profiles.clone(), dst.resolve.clone());
+            // Per destination, the store of its current workload: a rollout
+            // replaces it, so the old pod's policy watches end with it.
+            let stores = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                OrigDstAddr,
+                (
+                    std::sync::Arc<str>,
+                    std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
+                ),
+            >::new()));
             std::sync::Arc::new(move |dst: OrigDstAddr| -> dmesh::DmeshPolicyFuture {
-                match workloads.get(&dst.ip()) {
-                    Some(workload) => {
-                        let store = stores
-                            .lock()
-                            .expect("policy stores")
-                            .entry(workload.clone())
-                            .or_insert_with(|| dmesh_workload_policies(workload.clone()))
-                            .clone();
-                        let dst = pod_ports(dst);
-                        Box::pin(async move {
-                            inbound::policy::GetPolicy::get_policy(&store, dst.await)
-                        })
-                    }
-                    None => {
-                        let policy = inbound::policy::GetPolicy::get_policy(&p, dst);
-                        Box::pin(future::ready(policy))
-                    }
-                }
+                // An entry in DMESH_INBOUND_WORKLOADS wins over the discovered pod.
+                let listed = workloads.get(&dst.ip()).cloned();
+                let pod = pods(dst);
+                let (own, stores, new_store) =
+                    (own.clone(), stores.clone(), dmesh_workload_policies.clone());
+                Box::pin(async move {
+                    let (pod, discovered) = pod.await;
+                    let Some(workload) = listed.or(discovered) else {
+                        // No pod known: the proxy's own workload, as before discovery.
+                        return inbound::policy::GetPolicy::get_policy(&own, dst);
+                    };
+                    let store = {
+                        let mut stores = stores.lock().expect("policy stores");
+                        match stores.get(&dst) {
+                            Some((current, store)) if *current == workload => store.clone(),
+                            _ => {
+                                let store = new_store(workload.clone());
+                                stores.insert(dst, (workload, store.clone()));
+                                store
+                            }
+                        }
+                    };
+                    inbound::policy::GetPolicy::get_policy(&store, pod)
+                })
             })
         };
 

@@ -120,8 +120,8 @@ impl From<&FlowId> for DmeshTarget {
 /// authz gate can enforce it without threading a concrete `GetPolicy` type.
 pub type DmeshGetPolicy = Arc<dyn Fn(OrigDstAddr) -> DmeshPolicyFuture + Send + Sync>;
 
-/// A destination's inbound authorization policy, once its pod port is known
-/// (see [`pod_ports`]).
+/// A destination's inbound authorization policy, once its pod is known (see
+/// [`dst_pods`]).
 pub type DmeshPolicyFuture = Pin<Box<dyn Future<Output = AllowPolicy> + Send>>;
 
 /// Builds the inbound role of one connection's HTTP service (access log,
@@ -129,8 +129,8 @@ pub type DmeshPolicyFuture = Pin<Box<dyn Future<Output = AllowPolicy> + Send>>;
 /// destination's inbound policy; see `linkerd_app_inbound::fused`.
 pub type DmeshHttpWrap = Arc<dyn Fn(&DmeshTarget, AllowPolicy) -> http::conn_wrap::Wrap + Send + Sync>;
 
-/// The destinations whose inbound policy belongs to another workload than the
-/// proxy's own: `DMESH_INBOUND_WORKLOADS` names a file with one
+/// The destinations whose inbound policy workload is given instead of the pod
+/// [`dst_pods`] discovers: `DMESH_INBOUND_WORKLOADS` names a file with one
 /// `<destination IPv4> <policy workload>` pair per line, the workload as the
 /// policy controller takes it (`{"ns":"<namespace>","pod":"<pod>"}`). A sidecar
 /// asks for the policy of the one pod it runs in; this proxy is the inbound
@@ -166,49 +166,55 @@ pub fn inbound_workloads_from_env() -> std::collections::HashMap<std::net::IpAdd
     map
 }
 
-/// Maps a flow's original destination to its destination pod's port, the port
-/// the policy controller keeps the pod's inbound policy under. A client dials a
-/// Service (`ClusterIP:port`); its pods serve the Service's `targetPort`, the
-/// port of the endpoints the destination service resolves for the Service's
-/// name (its profile's logical address). An address without a logical name,
-/// such as a pod IP, already carries the pod's port. An address is watched
-/// from the first flow to it; until its endpoints are known (waited for as
-/// briefly as the policy in [`serve`]), the dialed port is kept.
-pub fn pod_ports<P, R>(
+/// Maps a flow's original destination to its destination pod, the workload and
+/// port the policy controller keeps the pod's inbound policy under. A client
+/// dials a Service (`ClusterIP:port`); its pods serve the Service's
+/// `targetPort`, the port of the endpoints the destination service resolves for
+/// the Service's name (its profile's logical address), and each endpoint is
+/// labelled with its pod's namespace and name. An address without a logical
+/// name, such as a pod IP, already carries the pod's port and is given no
+/// workload. An address is watched from the first flow to it; until its
+/// endpoints are known (waited for as briefly as the policy in [`serve`]), the
+/// dialed port is kept and the workload is unknown.
+pub fn dst_pods<P, R>(
     profiles: P,
     resolve: R,
-) -> impl Fn(OrigDstAddr) -> PodPortFuture + Send + Sync
+) -> impl Fn(OrigDstAddr) -> DstPodFuture + Send + Sync
 where
     P: profiles::GetProfile<Error = Error>,
     R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
 {
-    let ports = std::sync::Mutex::new(std::collections::HashMap::new());
-    move |dst: OrigDstAddr| -> PodPortFuture {
-        let mut rx = ports
+    let pods = std::sync::Mutex::new(std::collections::HashMap::new());
+    move |dst: OrigDstAddr| -> DstPodFuture {
+        let mut rx = pods
             .lock()
-            .expect("pod ports")
+            .expect("destination pods")
             .entry(dst)
-            .or_insert_with(|| watch_pod_port(profiles.clone(), resolve.clone(), dst))
+            .or_insert_with(|| watch_pod(profiles.clone(), resolve.clone(), dst))
             .clone();
         Box::pin(async move {
             let wait = std::time::Duration::from_millis(500);
             match tokio::time::timeout(wait, rx.wait_for(Option::is_some)).await {
-                Ok(Ok(port)) => OrigDstAddr(SocketAddr::new(dst.ip(), port.unwrap_or(dst.port()))),
+                Ok(Ok(pod)) => pod.clone().map_or((dst, None), |(port, workload)| {
+                    (OrigDstAddr(SocketAddr::new(dst.ip(), port)), workload)
+                }),
                 // Not known in time, or there are no endpoints to learn it from.
-                _ => dst,
+                _ => (dst, None),
             }
         })
     }
 }
 
-type PodPortFuture = Pin<Box<dyn Future<Output = OrigDstAddr> + Send>>;
+/// A destination's pod address and policy workload; see [`dst_pods`].
+type DstPodFuture = Pin<Box<dyn Future<Output = (OrigDstAddr, Option<Arc<str>>)> + Send>>;
 
-/// Watches the port of `dst`'s endpoints; see [`pod_ports`].
-fn watch_pod_port<P, R>(
+/// Watches the port and policy workload of one of `dst`'s endpoints (pods
+/// behind one Service share their policy); see [`dst_pods`].
+fn watch_pod<P, R>(
     mut profiles: P,
     resolve: R,
     dst: OrigDstAddr,
-) -> watch::Receiver<Option<u16>>
+) -> watch::Receiver<Option<(u16, Option<Arc<str>>)>>
 where
     P: profiles::GetProfile<Error = Error>,
     R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
@@ -226,16 +232,42 @@ where
             return;
         };
         let mut endpoints = std::pin::pin!(endpoints);
+        // The current endpoints, so a removed pod is not kept while others remain.
+        let mut pods = std::collections::BTreeMap::new();
         while let Some(Ok(update)) = endpoints.next().await {
-            if let Update::Reset(addrs) | Update::Add(addrs) = update {
-                if let Some((addr, _)) = addrs.first() {
-                    debug!(%dst, %service, port = addr.port(), "dmesh inbound policy port");
-                    tx.send_replace(Some(addr.port()));
+            match update {
+                Update::Reset(addrs) => {
+                    pods.clear();
+                    pods.extend(addrs.into_iter().map(|(addr, meta)| (addr, pod_workload(&meta))));
                 }
+                Update::Add(addrs) => {
+                    pods.extend(addrs.into_iter().map(|(addr, meta)| (addr, pod_workload(&meta))));
+                }
+                Update::Remove(addrs) => {
+                    for addr in &addrs {
+                        pods.remove(addr);
+                    }
+                }
+                Update::DoesNotExist => pods.clear(),
+            }
+            // With no endpoints left the last pod stays: its successor most
+            // likely shares its policy.
+            if let Some((addr, workload)) = pods.iter().next() {
+                debug!(%dst, %service, port = addr.port(), ?workload, "dmesh inbound policy pod");
+                tx.send_replace(Some((addr.port(), workload.clone())));
             }
         }
     });
     rx
+}
+
+/// The policy workload of an endpoint's pod, from the `namespace` and `pod`
+/// labels the destination service gives it (Kubernetes names need no JSON
+/// escaping); `None` for an endpoint that is not a pod.
+fn pod_workload(meta: &Metadata) -> Option<Arc<str>> {
+    let labels = meta.labels();
+    let (ns, pod) = (labels.get("namespace")?, labels.get("pod")?);
+    Some(format!(r#"{{"ns":"{ns}","pod":"{pod}"}}"#).into())
 }
 
 /// Serve DMA connections through the FUSED inbound-authz + outbound stack until
