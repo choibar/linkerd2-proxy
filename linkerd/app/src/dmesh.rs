@@ -11,17 +11,23 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use dmesh_doca::{dmesh_io_pair, DmeshEvent, DmeshIo, FlowId, Registrar};
+use futures::StreamExt;
 use linkerd_app_core::{
-    identity,
-    proxy::http,
+    identity, profiles,
+    proxy::{
+        api_resolve::{ConcreteAddr, Metadata},
+        core::{Resolve, Update},
+        http,
+    },
     svc::{self, NewService, Param, ServiceExt},
     tls,
     transport::addrs::{AddrPair, ClientAddr, OrigDstAddr, Remote, ServerAddr},
-    Conditional,
+    Conditional, Error,
 };
 use linkerd_app_inbound::policy::{dmesh_connection_authorized, AllowPolicy};
 use tokio::sync::{mpsc, watch};
@@ -112,7 +118,11 @@ impl From<&FlowId> for DmeshTarget {
 /// Looks up the destination's inbound authorization policy by original
 /// destination address. A closure over the inbound policy client, so the fused
 /// authz gate can enforce it without threading a concrete `GetPolicy` type.
-pub type DmeshGetPolicy = Arc<dyn Fn(OrigDstAddr) -> AllowPolicy + Send + Sync>;
+pub type DmeshGetPolicy = Arc<dyn Fn(OrigDstAddr) -> DmeshPolicyFuture + Send + Sync>;
+
+/// A destination's inbound authorization policy, once its pod port is known
+/// (see [`pod_ports`]).
+pub type DmeshPolicyFuture = Pin<Box<dyn Future<Output = AllowPolicy> + Send>>;
 
 /// Builds the inbound role of one connection's HTTP service (access log,
 /// request authorization, local rate limit) from its target and the
@@ -154,6 +164,78 @@ pub fn inbound_workloads_from_env() -> std::collections::HashMap<std::net::IpAdd
     }
     info!(destinations = map.len(), "dmesh inbound policy workloads loaded");
     map
+}
+
+/// Maps a flow's original destination to its destination pod's port, the port
+/// the policy controller keeps the pod's inbound policy under. A client dials a
+/// Service (`ClusterIP:port`); its pods serve the Service's `targetPort`, the
+/// port of the endpoints the destination service resolves for the Service's
+/// name (its profile's logical address). An address without a logical name,
+/// such as a pod IP, already carries the pod's port. An address is watched
+/// from the first flow to it; until its endpoints are known (waited for as
+/// briefly as the policy in [`serve`]), the dialed port is kept.
+pub fn pod_ports<P, R>(
+    profiles: P,
+    resolve: R,
+) -> impl Fn(OrigDstAddr) -> PodPortFuture + Send + Sync
+where
+    P: profiles::GetProfile<Error = Error>,
+    R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
+{
+    let ports = std::sync::Mutex::new(std::collections::HashMap::new());
+    move |dst: OrigDstAddr| -> PodPortFuture {
+        let mut rx = ports
+            .lock()
+            .expect("pod ports")
+            .entry(dst)
+            .or_insert_with(|| watch_pod_port(profiles.clone(), resolve.clone(), dst))
+            .clone();
+        Box::pin(async move {
+            let wait = std::time::Duration::from_millis(500);
+            match tokio::time::timeout(wait, rx.wait_for(Option::is_some)).await {
+                Ok(Ok(port)) => OrigDstAddr(SocketAddr::new(dst.ip(), port.unwrap_or(dst.port()))),
+                // Not known in time, or there are no endpoints to learn it from.
+                _ => dst,
+            }
+        })
+    }
+}
+
+type PodPortFuture = Pin<Box<dyn Future<Output = OrigDstAddr> + Send>>;
+
+/// Watches the port of `dst`'s endpoints; see [`pod_ports`].
+fn watch_pod_port<P, R>(
+    mut profiles: P,
+    resolve: R,
+    dst: OrigDstAddr,
+) -> watch::Receiver<Option<u16>>
+where
+    P: profiles::GetProfile<Error = Error>,
+    R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
+{
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(async move {
+        let service = match profiles.get_profile(profiles::LookupAddr(dst.0.into())).await {
+            Ok(Some(profile)) => profile.logical_addr(),
+            _ => None,
+        };
+        let Some(profiles::LogicalAddr(service)) = service else {
+            return;
+        };
+        let Ok(endpoints) = resolve.resolve(ConcreteAddr(service.clone())).await else {
+            return;
+        };
+        let mut endpoints = std::pin::pin!(endpoints);
+        while let Some(Ok(update)) = endpoints.next().await {
+            if let Update::Reset(addrs) | Update::Add(addrs) = update {
+                if let Some((addr, _)) = addrs.first() {
+                    debug!(%dst, %service, port = addr.port(), "dmesh inbound policy port");
+                    tx.send_replace(Some(addr.port()));
+                }
+            }
+        }
+    });
+    rx
 }
 
 /// Serve DMA connections through the FUSED inbound-authz + outbound stack until
@@ -265,7 +347,7 @@ pub async fn serve<N>(
                 // updated asynchronously once discovery responds; wait briefly
                 // for the discovered policy so the decision isn't made against
                 // the default. (Bounded so a connection is never blocked long.)
-                let mut policy = get_policy(target.param());
+                let mut policy = get_policy(target.param()).await;
                 let _ =
                     tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed())
                         .await;
