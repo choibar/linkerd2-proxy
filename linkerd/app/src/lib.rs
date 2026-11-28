@@ -340,11 +340,14 @@ impl Config {
         let dmesh_policies: dmesh::DmeshGetPolicy = {
             let p = inbound_policies.clone();
             let workloads = dmesh::inbound_workloads_from_env();
+            // The policy controller keeps a pod's policy under the pod's port,
+            // not the Service port a flow dialed.
+            let pod_ports = dmesh::pod_ports(dst.profiles.clone(), dst.resolve.clone());
             let stores = std::sync::Mutex::new(std::collections::HashMap::<
                 std::sync::Arc<str>,
                 std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
             >::new());
-            std::sync::Arc::new(move |dst: OrigDstAddr| {
+            std::sync::Arc::new(move |dst: OrigDstAddr| -> dmesh::DmeshPolicyFuture {
                 match workloads.get(&dst.ip()) {
                     Some(workload) => {
                         let store = stores
@@ -353,9 +356,15 @@ impl Config {
                             .entry(workload.clone())
                             .or_insert_with(|| dmesh_workload_policies(workload.clone()))
                             .clone();
-                        inbound::policy::GetPolicy::get_policy(&store, dst)
+                        let dst = pod_ports(dst);
+                        Box::pin(async move {
+                            inbound::policy::GetPolicy::get_policy(&store, dst.await)
+                        })
                     }
-                    None => inbound::policy::GetPolicy::get_policy(&p, dst),
+                    None => {
+                        let policy = inbound::policy::GetPolicy::get_policy(&p, dst);
+                        Box::pin(future::ready(policy))
+                    }
                 }
             })
         };
