@@ -359,10 +359,23 @@ impl Config {
                 let (own, stores, new_store) =
                     (own.clone(), stores.clone(), dmesh_workload_policies.clone());
                 Box::pin(async move {
-                    let (pod, discovered) = pod.await;
+                    let (pod, discovered) = match pod.await {
+                        dmesh::DstPod::Pod(pod, workload) => (pod, Some(workload)),
+                        // A pod IP carries its pod's port; its policy is looked
+                        // up under the proxy's own workload.
+                        dmesh::DstPod::PodIp => (dst, None),
+                        dmesh::DstPod::Unmeshed if listed.is_none() => {
+                            return dmesh::DmeshInbound::Unmeshed
+                        }
+                        dmesh::DstPod::Unknown if listed.is_none() => {
+                            return dmesh::DmeshInbound::Unknown
+                        }
+                        dmesh::DstPod::Unmeshed | dmesh::DstPod::Unknown => (dst, None),
+                    };
                     let Some(workload) = listed.or(discovered) else {
-                        // No pod known: the proxy's own workload, as before discovery.
-                        return inbound::policy::GetPolicy::get_policy(&own, dst);
+                        return dmesh::DmeshInbound::Policy(inbound::policy::GetPolicy::get_policy(
+                            &own, dst,
+                        ));
                     };
                     let store = {
                         let mut stores = stores.lock().expect("policy stores");
@@ -375,7 +388,7 @@ impl Config {
                             }
                         }
                     };
-                    inbound::policy::GetPolicy::get_policy(&store, pod)
+                    dmesh::DmeshInbound::Policy(inbound::policy::GetPolicy::get_policy(&store, pod))
                 })
             })
         };
