@@ -485,7 +485,7 @@ async fn serve_flow<N>(
         warn!("verified Pod identity could not be mapped to the configured mesh trust domain");
         return;
     }
-    let mut policy = get_policy(target.param());
+    let mut policy = get_policy(target.param()).await;
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed()).await;
     let tls: tls::ConditionalServerTls = target.param();
     let client: Remote<ClientAddr> = target.param();
