@@ -576,10 +576,25 @@ int32_t dmesh_doca_init(const char *dev_pci_addr,
 
 	fprintf(stderr, "Opened DOCA device %s\n", dev_pci_addr);
 
-	result = open_doca_device_rep_with_pci(objs->dev,
-					       DOCA_DEVINFO_REP_FILTER_NET,
-					       rep_pci_addr,
-					       &objs->rep_dev);
+	/* "vhca:<id>" names one host function's representor (a host SF or VF
+	 * reports its parent's PCI address). Only a control endpoint the group
+	 * marks dedicated_function takes its sessions' identity from it. */
+	if (strncmp(rep_pci_addr, "vhca:", 5) == 0) {
+		char *end;
+		unsigned long vhca = strtoul(rep_pci_addr + 5, &end, 10);
+		if (*end || end == rep_pci_addr + 5 || vhca > UINT16_MAX) {
+			result = DOCA_ERROR_INVALID_VALUE;
+			goto cleanup_handle;
+		}
+		result = open_doca_device_rep_with_vhca(objs->dev, DOCA_DEVINFO_REP_FILTER_NET,
+						       (uint16_t)vhca, &objs->rep_dev);
+		objs->function_vhca = (uint16_t)vhca;
+	} else {
+		result = open_doca_device_rep_with_pci(objs->dev,
+						       DOCA_DEVINFO_REP_FILTER_NET,
+						       rep_pci_addr,
+						       &objs->rep_dev);
+	}
 	if (result != DOCA_SUCCESS)
 		goto cleanup_handle;
 
@@ -677,6 +692,52 @@ static const struct dmesh_dispatch_peer_ops peer_group_ops = {
     .start = peer_group_start, .progress = peer_group_progress, .free = peer_group_free,
 };
 
+/* DMESH_FUNCTIONS: the dedicated host functions this DPU serves, one control
+ * endpoint each: a comma list of vhca ids, or "host-sf" for every host SF
+ * representor of dev (an SF the DPU created for itself, whose VUID carries
+ * "EC", is not a host function). Unset: none. Returns the count, or -1. */
+static int function_vhcas(const char *dev, uint16_t *vhcas, int max)
+{
+    const char *spec = getenv("DMESH_FUNCTIONS");
+    if (!spec || !*spec)
+        return 0;
+    int n = 0;
+    if (strcmp(spec, "host-sf") != 0) {
+        for (const char *p = spec; *p; ) {
+            char *end;
+            unsigned long v = strtoul(p, &end, 10);
+            if (end == p || v > UINT16_MAX || n == max || (*end && *end != ','))
+                return -1;
+            vhcas[n++] = (uint16_t)v;
+            p = *end ? end + 1 : end;
+        }
+        return n;
+    }
+    struct doca_dev *local = NULL;
+    struct doca_devinfo_rep **reps = NULL;
+    uint32_t count = 0;
+    if (open_doca_device_with_pci(dev, NULL, &local) != DOCA_SUCCESS)
+        return -1;
+    if (doca_devinfo_rep_create_list(local, DOCA_DEVINFO_REP_FILTER_NET, &reps, &count) != DOCA_SUCCESS) {
+        doca_dev_close(local);
+        return -1;
+    }
+    for (uint32_t i = 0; i < count && n < max; ++i) {
+        enum doca_pci_func_type type;
+        char vuid[DOCA_DEVINFO_REP_VUID_SIZE] = "";
+        uint16_t vhca;
+        if (doca_devinfo_rep_get_pci_func_type(reps[i], &type) == DOCA_SUCCESS &&
+            type == DOCA_PCI_FUNC_TYPE_SF &&
+            doca_devinfo_rep_get_vuid(reps[i], vuid, sizeof(vuid)) == DOCA_SUCCESS &&
+            !strstr(vuid, "EC") &&
+            doca_devinfo_rep_get_vhca_id(reps[i], &vhca) == DOCA_SUCCESS)
+            vhcas[n++] = vhca;
+    }
+    doca_devinfo_rep_destroy_list(reps);
+    doca_dev_close(local);
+    return n;
+}
+
 int32_t dmesh_doca_group_init(const char *dev, const char *rep, const char *name,
                              uint32_t count, struct objects **out)
 {
@@ -687,6 +748,10 @@ int32_t dmesh_doca_group_init(const char *dev, const char *rep, const char *name
         peer_ops_set = 1;
     }
     memset(out, 0, count * sizeof(*out));
+    /* Declared before any goto fail: the cleanup walks them. */
+    struct objects *functions[DMESH_MAX_FUNCTIONS] = {0};
+    uint16_t vhcas[DMESH_MAX_FUNCTIONS];
+    int nfunctions = 0;
     struct objects **controls = calloc(count, sizeof(*controls));
     if (!controls) return DOCA_ERROR_NO_MEMORY;
     doca_error_t result = DOCA_SUCCESS;
@@ -704,12 +769,29 @@ int32_t dmesh_doca_group_init(const char *dev, const char *rep, const char *name
         result = open_doca_device_with_pci(dev, NULL, &out[i]->dev);
         if (result != DOCA_SUCCESS) goto fail;
     }
+    /* One control endpoint per dedicated function, on its representor, under
+     * the name the host library dials by default. */
+    nfunctions = function_vhcas(dev, vhcas, DMESH_MAX_FUNCTIONS);
+    if (nfunctions < 0) { result = DOCA_ERROR_INVALID_VALUE; goto fail; }
+    for (int i = 0; i < nfunctions; ++i) {
+        char spec[16];
+        snprintf(spec, sizeof(spec), "vhca:%u", vhcas[i]);
+        result = dmesh_doca_init(dev, spec, "DPUMesh0", &functions[i]);
+        if (result != DOCA_SUCCESS) goto fail;
+        /* Before the dispatcher progresses its PE: no session is seen first. */
+        functions[i]->dedicated_function = true;
+    }
+    if (nfunctions)
+        fprintf(stderr, "[DMesh] serving %d dedicated host functions\n", nfunctions);
     struct dmesh_dispatcher *dispatcher = NULL;
-    result = dmesh_dispatcher_start(controls, out, count, &dispatcher);
+    result = dmesh_dispatcher_start_functions(controls, out, count, functions,
+                                              (size_t)(nfunctions > 0 ? nfunctions : 0), &dispatcher);
     if (result != DOCA_SUCCESS) goto fail;
     free(controls);
     return DOCA_SUCCESS;
 fail:
+    for (int i = 0; i < DMESH_MAX_FUNCTIONS; ++i)
+        dmesh_doca_comch_destroy(functions[i]);
     for (uint32_t i = 0; i < count; ++i) {
         dmesh_doca_comch_destroy(controls[i]);
         dmesh_doca_comch_destroy(out[i]);
