@@ -16,7 +16,7 @@ async fn frame(io: &mut tokio::io::DuplexStream) -> (u8, u8) {
 #[tokio::test]
 async fn no_rpc_and_no_ready_until_both_settings_and_ack_are_received() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut pool = pool(4, 4);
+        let mut pool = pool();
         let c = peer(&contract());
         pool.require_peers([c.peer_node.clone()]).unwrap();
         assert!(!pool.transport_ready());
@@ -56,7 +56,7 @@ async fn no_rpc_and_no_ready_until_both_settings_and_ack_are_received() {
 
 #[tokio::test]
 async fn lost_carrier_never_publishes_h2_ready_and_cannot_retry_on_same_lane() {
-    let mut pool = pool(4, 4);
+    let mut pool = pool();
     let lane = pool.prepare(negotiated(peer(&contract()))).unwrap();
     let permit = lane.claim_h2().unwrap();
     let (a, b) = tokio::io::duplex(128);
@@ -69,7 +69,7 @@ async fn lost_carrier_never_publishes_h2_ready_and_cannot_retry_on_same_lane() {
 #[tokio::test]
 async fn unresponsive_peer_times_out_without_readiness_or_another_h2_attempt() {
     for role in [Role::Client, Role::Server] {
-        let mut pool = pool(4, 4);
+        let mut pool = pool();
         let mut contract = contract();
         contract.role = role;
         let lane = pool.prepare(negotiated(contract)).unwrap();
@@ -94,7 +94,7 @@ async fn unresponsive_peer_times_out_without_readiness_or_another_h2_attempt() {
 
 #[test]
 fn every_configured_peer_remains_required_without_pods_or_requests() {
-    let mut pool = pool(4, 4);
+    let mut pool = pool();
     pool.require_peers(["source".into(), "second-source".into()])
         .unwrap();
     assert!(!pool.transport_ready());

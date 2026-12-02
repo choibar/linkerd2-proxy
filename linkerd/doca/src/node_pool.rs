@@ -183,7 +183,6 @@ pub struct Client {
     pub instance: u64,
     pub sender: h2::client::SendRequest<Bytes>,
     pub(crate) native: NativeRef,
-    pub(crate) admission: Arc<tokio::sync::Semaphore>,
 }
 type Key = (usize, Arc<str>);
 fn clients() -> &'static Mutex<HashMap<Key, Client>> {
@@ -222,14 +221,14 @@ pub(crate) struct NativeRef {
     pub thread: std::thread::ThreadId,
     pub alive: Arc<AtomicBool>,
 }
-fn receivers() -> &'static Mutex<HashMap<usize, mpsc::Sender<Incoming>>> {
-    static R: OnceLock<Mutex<HashMap<usize, mpsc::Sender<Incoming>>>> = OnceLock::new();
+fn receivers() -> &'static Mutex<HashMap<usize, mpsc::UnboundedSender<Incoming>>> {
+    static R: OnceLock<Mutex<HashMap<usize, mpsc::UnboundedSender<Incoming>>>> = OnceLock::new();
     R.get_or_init(Default::default)
 }
-/// Install the worker's request-policy adapter before admitting RPCs. A full or
-/// missing adapter refuses the affected stream; it never blocks the H2 parser.
-pub fn accept(worker: usize) -> mpsc::Receiver<Incoming> {
-    let (tx, rx) = mpsc::channel(128);
+/// Install the worker's request-policy adapter before admitting RPCs.
+/// Dispatch does not impose an RPC-count quota or block the H2 parser.
+pub fn accept(worker: usize) -> mpsc::UnboundedReceiver<Incoming> {
+    let (tx, rx) = mpsc::unbounded_channel();
     receivers().lock().unwrap().insert(worker, tx);
     rx
 }
@@ -365,7 +364,7 @@ async fn prewarm(
         dmesh_node_pool::wire::ALPN,
         dmesh_node_pool::wire::VERSION,
     )?;
-    let mut pool = Pool::new(info.worker, 1.try_into()?, 128.try_into()?, 32.try_into()?)?;
+    let mut pool = Pool::new(info.worker, 1.try_into()?)?;
     pool.require_peers([contract.peer_node.clone()])?;
     let lane = pool.prepare(negotiated)?;
     let permit = lane.claim_h2()?;
@@ -394,7 +393,6 @@ async fn prewarm(
                 instance: h2_instance,
                 sender,
                 native,
-                admission: Arc::new(tokio::sync::Semaphore::new(128)),
             },
         );
         tracing::info!(worker=id,peer=%key.1,instance,"native node-H2 READY");
@@ -423,11 +421,8 @@ async fn prewarm(
                     request,
                     respond,
                 };
-                if let Err(error) = receiver.try_send(incoming) {
-                    error
-                        .into_inner()
-                        .respond
-                        .send_reset(h2::Reason::REFUSED_STREAM);
+                if let Err(mut error) = receiver.send(incoming) {
+                    error.0.respond.send_reset(h2::Reason::REFUSED_STREAM);
                 }
             } else {
                 respond.send_reset(h2::Reason::REFUSED_STREAM);

@@ -29,15 +29,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit},
+    sync::Mutex as AsyncMutex,
     task::AbortHandle,
     time::{Instant, Sleep},
 };
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-pub fn refused() -> h2::Reason {
-    h2::Reason::REFUSED_STREAM
-}
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 #[repr(C)]
 struct RawWorkload {
@@ -154,30 +151,10 @@ struct Guard {
     raw: RawRpc,
     native: Option<NativeRef>,
     thread: std::thread::ThreadId,
-    _permit: Option<OwnedSemaphorePermit>,
-    _budget: Option<crate::node_budget::Permit>,
     revoked: std::sync::atomic::AtomicBool,
     authority_cache: AuthorityCache,
 }
 impl Guard {
-    fn admit(mut self) -> Result<Self, Error> {
-        let peer = if self.raw.outgoing == 1 {
-            &self.raw.destination.node
-        } else {
-            &self.raw.source.node
-        };
-        self._budget = Some(
-            crate::node_budget::acquire(
-                &text(peer),
-                text(&self.raw.source.uid).parse()?,
-                text(&self.raw.destination.uid).parse()?,
-            )
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::WouldBlock, "node RPC worker/peer/Pod cap")
-            })?,
-        );
-        Ok(self)
-    }
     fn active(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.revoked.load(Ordering::Acquire) {
@@ -348,12 +325,11 @@ impl Incoming {
             raw,
             native: Some(self.native.clone()),
             thread: std::thread::current().id(),
-            _permit: None,
-            _budget: None,
+
             revoked: false.into(),
             authority_cache: AuthorityCache::default(),
         };
-        verified(Arc::new(guard.admit()?))
+        verified(Arc::new(guard))
     }
 }
 struct Upload(AbortHandle);
@@ -528,8 +504,13 @@ async fn exchange(
     let response = tokio::time::timeout_at(deadline, response).await??;
     guard.check()?;
     if let Some(native) = &guard.native {
-        tracing::debug!(worker=guard.raw.worker,lane_slot=native.slot,lane_instance=native.instance,stream,
-            "node RPC response headers");
+        tracing::debug!(
+            worker = guard.raw.worker,
+            lane_slot = native.slot,
+            lane_instance = native.instance,
+            stream,
+            "node RPC response headers"
+        );
     }
     wire::check_no_metadata(response.headers())?;
     Ok(response.map(|body| BoxBody::new(RecvBody::new(body, guard, upload))))
@@ -563,18 +544,14 @@ pub async fn request(
         )
     } == 0
     {
-        let v = verified(Arc::new(
-            Guard {
-                raw,
-                native: None,
-                thread: std::thread::current().id(),
-                _permit: None,
-                _budget: None,
-                revoked: false.into(),
-                authority_cache: AuthorityCache::default(),
-            }
-            .admit()?,
-        ))?;
+        let v = verified(Arc::new(Guard {
+            raw,
+            native: None,
+            thread: std::thread::current().id(),
+
+            revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
+        }))?;
         // Local delivery also strips application-supplied internal fields.
         request.headers_mut().remove(wire::SOURCE);
         request.headers_mut().remove(wire::DESTINATION);
@@ -601,22 +578,15 @@ pub async fn request(
         {
             continue;
         }
-        let mut guard = Guard {
+        let guard = Guard {
             raw,
             native: Some(client.native),
             thread: std::thread::current().id(),
-            _permit: None,
-            _budget: None,
+
             revoked: false.into(),
             authority_cache: AuthorityCache::default(),
         };
-        guard._permit = Some(
-            client
-                .admission
-                .try_acquire_owned()
-                .map_err(|_| unavailable())?,
-        );
-        let guard = Arc::new(guard.admit()?);
+        let guard = Arc::new(guard);
         tracing::debug!(worker,peer=%client.contract.peer_node,instance=client.instance,%original,%endpoint,source_uid=%origin.pod_uid,"node RPC fixed lane");
         Metadata {
             source: workload(&guard.raw.source)?.uid,
@@ -692,8 +662,7 @@ impl HostBackends {
             raw,
             native: None,
             thread: std::thread::current().id(),
-            _permit: None,
-            _budget: None,
+
             revoked: false.into(),
             authority_cache: AuthorityCache::default(),
         });
@@ -754,7 +723,6 @@ pub async fn respond(
 }
 struct HoldBody {
     body: BoxBody,
-    _permit: OwnedSemaphorePermit,
     invalidated: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
     done: bool,
 }
@@ -780,13 +748,11 @@ impl Body for HoldBody {
 }
 pub fn hold_response(
     response: http::Response<BoxBody>,
-    permit: OwnedSemaphorePermit,
     invalidated: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> http::Response<BoxBody> {
     response.map(|body| {
         BoxBody::new(HoldBody {
             body,
-            _permit: permit,
             invalidated: Box::pin(invalidated),
             done: false,
         })
@@ -796,7 +762,6 @@ pub fn hold_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::{oneshot, Semaphore};
     #[test]
     fn verified_policy_address_is_service_ip_while_backend_keeps_pod_ip() {
         let mut raw: RawRpc = unsafe { std::mem::zeroed() };
@@ -822,8 +787,6 @@ mod tests {
             raw,
             native: None,
             thread: std::thread::current().id(),
-            _permit: None,
-            _budget: None,
             revoked: false.into(),
             authority_cache: AuthorityCache::default(),
         }))
@@ -835,6 +798,8 @@ mod tests {
         );
         assert_eq!(v.service_uid, "55555555-5555-5555-5555-555555555555");
     }
+    use tokio::sync::oneshot;
+
     #[test]
     fn cached_authority_still_observes_revocation_and_membership_changes() {
         let cache = AuthorityCache::default();
@@ -866,19 +831,12 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn policy_retirement_wakes_a_body_and_holds_admission_until_drop() {
-        let budget = Arc::new(Semaphore::new(1));
-        let permit = budget.clone().try_acquire_owned().unwrap();
+    async fn policy_retirement_still_wakes_and_terminates_a_response_body() {
         let (close, closed) = oneshot::channel();
-        let mut body = hold_response(
-            http::Response::new(BoxBody::new(PendingBody)),
-            permit,
-            async {
-                let _ = closed.await;
-            },
-        )
+        let mut body = hold_response(http::Response::new(BoxBody::new(PendingBody)), async {
+            let _ = closed.await;
+        })
         .into_body();
-        assert_eq!(budget.available_permits(), 0);
         close.send(()).unwrap();
         let frame = tokio::time::timeout(
             Duration::from_millis(100),
@@ -892,9 +850,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert_eq!(budget.available_permits(), 0);
         drop(body);
-        assert_eq!(budget.available_permits(), 1);
     }
     #[test]
     fn late_rpc_guard_never_reads_retired_native_or_authority_pointers() {
@@ -912,8 +868,7 @@ mod tests {
             raw,
             native: Some(native),
             thread: std::thread::current().id(),
-            _permit: None,
-            _budget: None,
+
             revoked: false.into(),
             authority_cache: AuthorityCache::default(),
         };

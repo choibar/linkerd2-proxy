@@ -206,9 +206,6 @@ pub struct Lane {
     h2_claimed: bool,
     h2_ready: Arc<AtomicBool>,
     entries: HashMap<u32, Entry>,
-    by_pod: HashMap<PodUid, usize>,
-    rpc_cap: NonZeroUsize,
-    pod_cap: NonZeroUsize,
 }
 impl Lane {
     pub fn contract(&self) -> &Contract {
@@ -278,16 +275,6 @@ impl Lane {
         self.highest_stream = stream;
         if self.phase != Phase::Ready {
             return Err(Error::NotReady);
-        }
-        if self.entries.len() >= self.rpc_cap.get()
-            || [metadata.source, metadata.destination]
-                .iter()
-                .any(|uid| self.by_pod.get(uid).copied().unwrap_or(0) >= self.pod_cap.get())
-        {
-            return Err(Error::Capacity);
-        }
-        for uid in pods(metadata) {
-            *self.by_pod.entry(uid).or_default() += 1;
         }
         self.entries.insert(
             stream,
@@ -393,7 +380,7 @@ impl Lane {
         }
     }
     /// RST, normal completion and revocation all stop admission to this RPC.
-    /// Keep its quotas and registration pinned while external references drain.
+    /// Keep its registration pinned while external references drain.
     pub fn retire(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.entry(ticket)?;
         let entry = self.entries.get_mut(&ticket.stream).expect("checked");
@@ -411,14 +398,7 @@ impl Lane {
         if !matches!(self.entry(ticket)?.state, State::Retiring(_)) {
             return Err(Error::Active);
         }
-        let entry = self.entries.remove(&ticket.stream).expect("checked");
-        for uid in pods(entry.metadata) {
-            let count = self.by_pod.get_mut(&uid).expect("charged");
-            *count -= 1;
-            if *count == 0 {
-                self.by_pod.remove(&uid);
-            }
-        }
+        self.entries.remove(&ticket.stream).expect("checked");
         Ok(())
     }
     pub fn close(&mut self) -> Result<(), Error> {
@@ -429,37 +409,23 @@ impl Lane {
         Ok(())
     }
 }
-fn pods(metadata: Metadata) -> impl Iterator<Item = PodUid> {
-    std::iter::once(metadata.source)
-        .chain((metadata.destination != metadata.source).then_some(metadata.destination))
-}
-
 /// One registry per ARM worker, keyed only by authenticated peer node. Pods,
 /// endpoints and RPC concurrency never add another H2 on an existing lane.
 pub struct Pool {
     owner: u16,
     max_peers: NonZeroUsize,
-    rpc_cap: NonZeroUsize,
-    pod_cap: NonZeroUsize,
     lanes: HashMap<Arc<str>, Lane>,
     identity: Option<(Arc<str>, Arc<str>, NonZeroU16)>,
     required: Option<HashSet<Arc<str>>>,
 }
 impl Pool {
-    pub fn new(
-        owner: u16,
-        max_peers: NonZeroUsize,
-        rpc_cap: NonZeroUsize,
-        pod_cap: NonZeroUsize,
-    ) -> Result<Self, Error> {
+    pub fn new(owner: u16, max_peers: NonZeroUsize) -> Result<Self, Error> {
         if owner >= 16 {
             return Err(Error::Owner);
         }
         Ok(Self {
             owner,
             max_peers,
-            rpc_cap,
-            pod_cap,
             lanes: HashMap::new(),
             identity: None,
             required: None,
@@ -511,9 +477,6 @@ impl Pool {
                 h2_claimed: false,
                 h2_ready: Arc::new(AtomicBool::new(false)),
                 entries: HashMap::new(),
-                by_pod: HashMap::new(),
-                rpc_cap: self.rpc_cap,
-                pod_cap: self.pod_cap,
             },
         );
         Ok(self.lanes.get_mut(&peer).expect("inserted"))

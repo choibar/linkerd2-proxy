@@ -69,11 +69,11 @@ async fn shared_h2_demux_policy_hpack_eviction_fragmentation_and_stream_cancella
                 wire: trace.clone(),
                 writes: 0,
             };
-            let mut registry = pool(32, 32);
+            let mut registry = pool();
             registry.prepare(negotiated(contract())).unwrap();
             let server_permit = registry.lane("source").unwrap().claim_h2().unwrap();
             assert!(registry.lane("source").unwrap().claim_h2().is_err());
-            let mut client_registry = pool(32, 32);
+            let mut client_registry = pool();
             let client_permit = client_registry
                 .prepare(negotiated(peer(&contract())))
                 .unwrap()
@@ -82,7 +82,6 @@ async fn shared_h2_demux_policy_hpack_eviction_fragmentation_and_stream_cancella
             let settings = Settings {
                 header_table_bytes: 128,
                 header_list_bytes: 4096,
-                concurrent_streams: 32,
                 ..Settings::default()
             };
             let registry = Rc::new(RefCell::new(registry));
@@ -311,4 +310,68 @@ async fn shared_h2_demux_policy_hpack_eviction_fragmentation_and_stream_cancella
     )
     .await
     .expect("shared H2 fixture timed out");
+}
+
+#[tokio::test]
+async fn one_h2_keeps_512_streams_open_until_the_server_responds() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut server_pool = pool();
+        let server_permit = server_pool
+            .prepare(negotiated(contract()))
+            .unwrap()
+            .claim_h2()
+            .unwrap();
+        let mut client_pool = pool();
+        let client_permit = client_pool
+            .prepare(negotiated(peer(&contract())))
+            .unwrap()
+            .claim_h2()
+            .unwrap();
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (accepted, all_accepted) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = server_permit
+                .server(server_io, Settings::default())
+                .await
+                .unwrap();
+            let mut responses = Vec::new();
+            // No stream completes until all512 have arrived on this one H2.
+            for _ in 0..512 {
+                let (_, respond) = connection.accept().await.unwrap().unwrap();
+                responses.push(respond);
+            }
+            accepted.send(()).unwrap();
+            for mut respond in responses {
+                respond.send_response(Response::new(()), true).unwrap();
+            }
+            while connection.accept().await.is_some() {}
+        });
+        let (mut client, connection) = client_permit
+            .client(client_io, Settings::default())
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut responses = Vec::new();
+        for _ in 0..512 {
+            client = client.ready().await.unwrap();
+            let (response, _) = client
+                .send_request(
+                    Request::builder()
+                        .uri("http://same-pod/echo")
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            responses.push(response);
+        }
+        all_accepted.await.unwrap();
+        for response in responses {
+            assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+        }
+        driver.abort();
+        server.abort();
+    })
+    .await
+    .expect("all512 RPC streams must coexist on the pre-established H2");
 }

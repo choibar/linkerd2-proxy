@@ -49,24 +49,12 @@ pub fn peer(c: &Contract) -> Contract {
 pub fn negotiated(c: Contract) -> Negotiated {
     c.negotiate(&peer(&c), wire::ALPN, wire::VERSION).unwrap()
 }
-pub fn pool(rpcs: usize, per_pod: usize) -> Pool {
-    Pool::new(
-        0,
-        NonZeroUsize::new(2).unwrap(),
-        rpcs.try_into().unwrap(),
-        per_pod.try_into().unwrap(),
-    )
-    .unwrap()
+pub fn pool() -> Pool {
+    Pool::new(0, NonZeroUsize::new(2).unwrap()).unwrap()
 }
 pub fn ready(lane: &mut Lane) {
     let permit = lane.claim_h2().unwrap();
-    let mut remote = Pool::new(
-        lane.contract().owner,
-        2.try_into().unwrap(),
-        4.try_into().unwrap(),
-        4.try_into().unwrap(),
-    )
-    .unwrap();
+    let mut remote = Pool::new(lane.contract().owner, 2.try_into().unwrap()).unwrap();
     let other = remote
         .prepare(negotiated(peer(lane.contract())))
         .unwrap()

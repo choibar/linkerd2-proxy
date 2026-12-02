@@ -15,7 +15,6 @@ pub struct Settings {
     pub setup_timeout: Duration,
     pub header_table_bytes: u32,
     pub header_list_bytes: u32,
-    pub concurrent_streams: u32,
     pub stream_window_bytes: u32,
     pub connection_window_bytes: u32,
 }
@@ -25,7 +24,6 @@ impl Default for Settings {
             setup_timeout: Duration::from_secs(30),
             header_table_bytes: 4096,
             header_list_bytes: 16 * 1024,
-            concurrent_streams: 128,
             stream_window_bytes: 65535,
             connection_window_bytes: 1024 * 1024,
         }
@@ -35,7 +33,6 @@ impl Settings {
     fn validate(self) -> Result<(), Error> {
         if self.setup_timeout.is_zero()
             || self.header_list_bytes == 0
-            || self.concurrent_streams == 0
             || self.stream_window_bytes > 0x7fff_ffff
             || self.connection_window_bytes > 0x7fff_ffff
         {
@@ -89,8 +86,6 @@ impl H2Permit {
                 .enable_push(false)
                 .header_table_size(settings.header_table_bytes)
                 .max_header_list_size(settings.header_list_bytes)
-                .max_concurrent_streams(settings.concurrent_streams)
-                .initial_max_send_streams(settings.concurrent_streams as usize)
                 .initial_window_size(settings.stream_window_bytes)
                 .initial_connection_window_size(settings.connection_window_bytes)
                 .handshake(io)
@@ -120,7 +115,6 @@ impl H2Permit {
             let mut connection = h2::server::Builder::new()
                 .header_table_size(settings.header_table_bytes)
                 .max_header_list_size(settings.header_list_bytes)
-                .max_concurrent_streams(settings.concurrent_streams)
                 .initial_window_size(settings.stream_window_bytes)
                 .initial_connection_window_size(settings.connection_window_bytes)
                 .handshake(io)
