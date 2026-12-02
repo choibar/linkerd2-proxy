@@ -26,6 +26,8 @@ fn contract_rejects_worker_direction_version_and_owner_mismatch() {
     }
     assert!(c.negotiate(&peer(&c), b"dmesh4/1", wire::VERSION).is_err());
     assert!(c.negotiate(&peer(&c), wire::ALPN, 0).is_err());
+    assert!(c.negotiate(&peer(&c), b"dmesh-node-h2/1", 1).is_err());
+    assert!(c.negotiate(&peer(&c), wire::ALPN, 1).is_err());
     let mut c = c;
     c.workers = 16.try_into().unwrap();
     c.owner = 7;

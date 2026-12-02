@@ -59,7 +59,7 @@ impl DmeshTarget {
             v.source.service_account, v.source.namespace, domain
         ))?;
         Ok(Self {
-            orig_dst: OrigDstAddr(v.binding.registration.address),
+            orig_dst: OrigDstAddr(v.service_addr),
             client: Remote(ClientAddr(SocketAddr::new(v.source.ip, 0))),
             client_id: Some(tls::ClientId(id)),
         })

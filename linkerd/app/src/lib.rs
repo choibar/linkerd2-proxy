@@ -379,7 +379,10 @@ impl Config {
                         }
                         let store = stores
                             .entry(key)
-                            .or_insert_with(|| dmesh_workload_policies(workload.into()))
+                            .or_insert_with(|| {
+                                tracing::info!(service=%dst,policy_workload=%workload,"node inbound policy watch");
+                                dmesh_workload_policies(workload.into())
+                            })
                             .clone();
                         return inbound::policy::GetPolicy::get_policy(&store, dst);
                     }

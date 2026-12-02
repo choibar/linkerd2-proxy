@@ -19,6 +19,9 @@ pub fn metadata(source: u32, destination: u32, port: u16) -> Metadata {
         source: uid(source),
         destination: uid(destination),
         port: port.try_into().unwrap(),
+        service: uid(10),
+        service_ip: "10.96.0.1".parse().unwrap(),
+        service_port: port.try_into().unwrap(),
     }
 }
 pub fn contract() -> Contract {

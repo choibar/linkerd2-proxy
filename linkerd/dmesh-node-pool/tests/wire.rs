@@ -9,12 +9,18 @@ fn exact_wire_and_uuid_byte_order() {
         source: "00112233-4455-6677-8899-aabbccddeeff".parse().unwrap(),
         destination: "ffeeddcc-bbaa-9988-7766-554433221100".parse().unwrap(),
         port: 8080.try_into().unwrap(),
+        service: uid(10),
+        service_ip: "10.96.0.1".parse().unwrap(),
+        service_port: 8080.try_into().unwrap(),
     };
     let mut headers = HeaderMap::new();
     headers.insert("host", HeaderValue::from_static("original.test"));
     meta.insert(&mut headers);
     assert_eq!(headers[SOURCE], "ABEiM0RVZneImaq7zN3u_w");
-    assert_eq!(headers[DESTINATION], "_-7dzLuqmYh3ZlVEMyIRAB-Q");
+    assert_eq!(
+        headers[DESTINATION],
+        "_-7dzLuqmYh3ZlVEMyIRAB-QABEiM0RVZneImQAAAAAACgpgAAEfkA"
+    );
     assert_eq!(Metadata::take(&mut headers).unwrap(), meta);
     assert_eq!(headers.len(), 1);
     assert_eq!(headers["host"], "original.test");
@@ -91,4 +97,39 @@ fn full_port_range_independent_values_and_trailer_gate() {
     ] {
         assert!(value.parse::<PodUid>().is_err());
     }
+}
+
+#[test]
+fn service_binding_is_independent_of_backend_and_legacy_metadata_is_rejected() {
+    let first = metadata(1, 3, 8080);
+    let mut second = first;
+    second.service = uid(11);
+    second.service_ip = "10.96.0.2".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    first.insert(&mut headers);
+    let original = headers[DESTINATION].clone();
+    second.insert(&mut headers);
+    assert_ne!(headers[DESTINATION], original);
+    assert_eq!(Metadata::take(&mut headers).unwrap(), second);
+    first.insert(&mut headers);
+    headers.insert(
+        DESTINATION,
+        HeaderValue::from_static("_-7dzLuqmYh3ZlVEMyIRAB-Q"),
+    );
+    assert_eq!(Metadata::take(&mut headers), Err(Error::Encoding));
+    assert!(headers.is_empty());
+    let zero_port = first;
+    // The encoded Service port is checked independently of the backend port.
+    zero_port.insert(&mut headers);
+    use base64::Engine as _;
+    let mut value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(headers[DESTINATION].as_bytes())
+        .unwrap();
+    value[38..40].fill(0);
+    headers.insert(
+        DESTINATION,
+        HeaderValue::from_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value))
+            .unwrap(),
+    );
+    assert_eq!(Metadata::take(&mut headers), Err(Error::Port));
 }

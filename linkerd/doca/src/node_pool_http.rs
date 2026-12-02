@@ -98,6 +98,9 @@ extern "C" {
         src: *const c_char,
         dst: *const c_char,
         port: u16,
+        service_uid: *const c_char,
+        vip: u32,
+        vip_port: u16,
         out: *mut RawRpc,
     ) -> i32;
     fn peer_node_pool_rpc_authority_generation(r: *const RawRpc) -> u64;
@@ -227,6 +230,8 @@ pub struct Verified {
     pub source: Workload,
     pub destination: Workload,
     pub destination_name: String,
+    pub service_uid: String,
+    pub service_addr: SocketAddr,
     pub binding: Binding,
     guard: Arc<Guard>,
 }
@@ -242,6 +247,12 @@ fn verified(guard: Arc<Guard>) -> Result<Verified, Error> {
     let source = workload(&guard.raw.source)?;
     let destination = workload(&guard.raw.destination)?;
     let address = SocketAddr::new(destination.ip, guard.raw.port);
+    let service_uid = text(&guard.raw.service_uid);
+    let _: wire::PodUid = service_uid.parse()?;
+    let service_ip = Ipv4Addr::from(guard.raw.vip.to_ne_bytes());
+    if service_ip.is_unspecified() || guard.raw.vip_port == 0 {
+        return Err(unavailable().into());
+    }
     let registration = Arc::new(LocalRegistration::new(
         destination.uid,
         address,
@@ -256,6 +267,8 @@ fn verified(guard: Arc<Guard>) -> Result<Verified, Error> {
         source: source.clone(),
         destination: destination.clone(),
         destination_name: text(&guard.raw.destination.name),
+        service_uid,
+        service_addr: SocketAddr::new(service_ip.into(), guard.raw.vip_port),
         binding: Binding {
             source,
             destination,
@@ -312,6 +325,7 @@ impl Incoming {
         }
         let src = CString::new(m.source.to_string())?;
         let dst = CString::new(m.destination.to_string())?;
+        let service = CString::new(m.service.to_string())?;
         let mut raw: RawRpc = unsafe { std::mem::zeroed() };
         if unsafe {
             peer_node_pool_rpc_destination(
@@ -321,6 +335,9 @@ impl Incoming {
                 src.as_ptr(),
                 dst.as_ptr(),
                 m.port.get(),
+                service.as_ptr(),
+                u32::from_ne_bytes(m.service_ip.octets()),
+                m.service_port.get(),
                 &mut raw,
             )
         } != 0
@@ -605,6 +622,9 @@ pub async fn request(
             source: workload(&guard.raw.source)?.uid,
             destination: workload(&guard.raw.destination)?.uid,
             port: guard.raw.port.try_into()?,
+            service: text(&guard.raw.service_uid).parse()?,
+            service_ip: Ipv4Addr::from(guard.raw.vip.to_ne_bytes()),
+            service_port: guard.raw.vip_port.try_into()?,
         }
         .insert(request.headers_mut());
         return exchange(client.sender, request, guard).await;
@@ -777,6 +797,44 @@ pub fn hold_response(
 mod tests {
     use super::*;
     use tokio::sync::{oneshot, Semaphore};
+    #[test]
+    fn verified_policy_address_is_service_ip_while_backend_keeps_pod_ip() {
+        let mut raw: RawRpc = unsafe { std::mem::zeroed() };
+        fn set(dst: &mut [c_char], value: &str) {
+            for (dst, src) in dst.iter_mut().zip(value.bytes()) {
+                *dst = src as c_char;
+            }
+        }
+        set(&mut raw.source.uid, "11111111-1111-1111-1111-111111111111");
+        set(
+            &mut raw.destination.uid,
+            "22222222-2222-2222-2222-222222222222",
+        );
+        set(&mut raw.service_uid, "55555555-5555-5555-5555-555555555555");
+        raw.destination.ip = u32::from_ne_bytes([10, 1, 0, 1]);
+        raw.vip = u32::from_ne_bytes([10, 96, 0, 1]);
+        raw.port = 8080;
+        raw.vip_port = 8080;
+        raw.session = 1;
+        raw.epoch = 1;
+        raw.generation = 1;
+        let v = verified(Arc::new(Guard {
+            raw,
+            native: None,
+            thread: std::thread::current().id(),
+            _permit: None,
+            _budget: None,
+            revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
+        }))
+        .unwrap();
+        assert_eq!(v.service_addr, "10.96.0.1:8080".parse().unwrap());
+        assert_eq!(
+            v.binding.registration.address,
+            "10.1.0.1:8080".parse().unwrap()
+        );
+        assert_eq!(v.service_uid, "55555555-5555-5555-5555-555555555555");
+    }
     #[test]
     fn cached_authority_still_observes_revocation_and_membership_changes() {
         let cache = AuthorityCache::default();

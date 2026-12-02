@@ -279,6 +279,9 @@ async fn probe(worker: usize, mut socket: tokio::net::TcpStream) -> Result<(), E
         source: fields[1].parse()?,
         destination: fields[2].parse()?,
         port: fields[3].parse()?,
+        service: "55555555-5555-5555-5555-555555555555".parse()?,
+        service_ip: "10.96.0.1".parse()?,
+        service_port: fields[3].parse()?,
     };
     let client = node_pool::client(worker, fields[0]).ok_or_else(lost)?;
     let mut sender = client.sender.ready().await?;
@@ -373,6 +376,9 @@ mod tests {
                 source: "00112233-4455-6677-8899-aabbccddeeff".parse().unwrap(),
                 destination: "ffeeddcc-bbaa-9988-7766-554433221100".parse().unwrap(),
                 port: 8080.try_into().unwrap(),
+                service: "55555555-5555-5555-5555-555555555555".parse().unwrap(),
+                service_ip: "10.96.0.1".parse().unwrap(),
+                service_port: 8080.try_into().unwrap(),
             };
             let mut request = http::Request::builder()
                 .uri("http://fixture/test")

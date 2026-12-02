@@ -33,15 +33,26 @@ pub(crate) fn install(worker: usize, get_policy: DmeshGetPolicy, wrap: DmeshHttp
                 Box::pin(async move {
                     let permit = permit?;
                     verified.check()?;
-                    tracing::debug!(worker,source_uid=%verified.source.uid,source_ip=%verified.source.ip,destination_uid=%verified.destination.uid,"node RPC request policy bridge");
+                    tracing::debug!(worker,source_uid=%verified.source.uid,source_ip=%verified.source.ip,destination_uid=%verified.destination.uid,service_uid=%verified.service_uid,service=%verified.service_addr,"node RPC request policy bridge");
                     let target = DmeshTarget::from_node(&verified)?;
                     let workload = format!(
                         "{{\"ns\":\"{}\",\"pod\":\"{}\"}}",
                         verified.destination.namespace, verified.destination_name
                     );
                     let mut policy = get_policy(
-                        OrigDstAddr(verified.binding.registration.address),
-                        Some((verified.destination.uid.to_string(), workload)),
+                        OrigDstAddr(verified.service_addr),
+                        // Service IP is the policy address and Service UID scopes
+                        // its lifetime. The controller's inbound API still needs
+                        // the actual selected Pod's namespace/name and port.
+                        Some((
+                            format!(
+                                "{}:{}:{}",
+                                verified.service_uid,
+                                verified.service_addr,
+                                verified.destination.uid
+                            ),
+                            workload,
+                        )),
                     );
                     // Node stores start denied. A real destination policy must arrive;
                     // the proxy's own startup/default policy never authorizes this RPC.
