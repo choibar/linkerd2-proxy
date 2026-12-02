@@ -20,7 +20,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     os::raw::{c_char, c_void},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -97,7 +100,8 @@ extern "C" {
         port: u16,
         out: *mut RawRpc,
     ) -> i32;
-    fn peer_node_pool_rpc_active(r: *const RawRpc) -> i32;
+    fn peer_node_pool_rpc_authority_generation(r: *const RawRpc) -> u64;
+    fn peer_node_pool_rpc_validate(r: *const RawRpc) -> u64;
     fn peer_node_pool_rpc_backend(r: *const RawRpc, out: *mut RawRpc) -> i32;
     fn peer_node_pool_rpc_release(r: *mut RawRpc);
 }
@@ -122,6 +126,27 @@ fn native_active(n: &NativeRef) -> bool {
         && n.alive.load(std::sync::atomic::Ordering::Acquire)
         && unsafe { peer_node_pool_lane_valid(n.worker as *mut _, n.slot, n.instance) } != 0
 }
+/// Cache a successful validation only for the immutable snapshot it checked.
+/// The caller still checks registration revocation and native ownership on
+/// every poll. No snapshot or worker pointer escapes its existing lifetime.
+#[derive(Default)]
+struct AuthorityCache(AtomicU64);
+impl AuthorityCache {
+    fn active(&self, generation: u64, validate: impl FnOnce() -> u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        if self.0.load(Ordering::Relaxed) == generation {
+            return true;
+        }
+        let validated = validate();
+        if validated == 0 {
+            return false;
+        }
+        self.0.store(validated, Ordering::Relaxed);
+        true
+    }
+}
 struct Guard {
     raw: RawRpc,
     native: Option<NativeRef>,
@@ -129,6 +154,7 @@ struct Guard {
     _permit: Option<OwnedSemaphorePermit>,
     _budget: Option<crate::node_budget::Permit>,
     revoked: std::sync::atomic::AtomicBool,
+    authority_cache: AuthorityCache,
 }
 impl Guard {
     fn admit(mut self) -> Result<Self, Error> {
@@ -156,7 +182,10 @@ impl Guard {
         }
         let active = self.thread == std::thread::current().id()
             && self.native.as_ref().is_none_or(native_active)
-            && unsafe { peer_node_pool_rpc_active(&self.raw) } != 0;
+            && self.authority_cache.active(
+                unsafe { peer_node_pool_rpc_authority_generation(&self.raw) },
+                || unsafe { peer_node_pool_rpc_validate(&self.raw) },
+            );
         if !active {
             self.revoked.store(true, Ordering::Release);
         }
@@ -305,6 +334,7 @@ impl Incoming {
             _permit: None,
             _budget: None,
             revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
         };
         verified(Arc::new(guard.admit()?))
     }
@@ -524,6 +554,7 @@ pub async fn request(
                 _permit: None,
                 _budget: None,
                 revoked: false.into(),
+                authority_cache: AuthorityCache::default(),
             }
             .admit()?,
         ))?;
@@ -560,6 +591,7 @@ pub async fn request(
             _permit: None,
             _budget: None,
             revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
         };
         guard._permit = Some(
             client
@@ -643,6 +675,7 @@ impl HostBackends {
             _permit: None,
             _budget: None,
             revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
         });
         let io = node_backend::connect(&v.binding, Duration::from_secs(5)).await?;
         v.check()?;
@@ -744,6 +777,25 @@ pub fn hold_response(
 mod tests {
     use super::*;
     use tokio::sync::{oneshot, Semaphore};
+    #[test]
+    fn cached_authority_still_observes_revocation_and_membership_changes() {
+        let cache = AuthorityCache::default();
+        assert!(cache.active(2, || 2));
+        assert!(cache.active(2, || panic!("unchanged authority must not lock")));
+        assert!(!cache.active(0, || panic!("revoked registration must not validate")));
+        assert!(!cache.active(3, || 0)); // endpoint removed, registration still live
+    }
+
+    #[test]
+    fn authority_cache_records_the_validated_snapshot_not_a_newer_generation() {
+        let cache = AuthorityCache::default();
+        // A publication races full validation. Only snapshot 2 was checked;
+        // caching the observed generation 3 here would bypass its revocation.
+        assert!(cache.active(3, || 2));
+        assert!(!cache.active(3, || 0));
+        assert!(cache.active(4, || 4)); // unrelated update can validate successfully
+        assert!(cache.active(4, || panic!("snapshot already checked")));
+    }
     struct PendingBody;
     impl Body for PendingBody {
         type Data = Bytes;
@@ -805,6 +857,7 @@ mod tests {
             _permit: None,
             _budget: None,
             revoked: false.into(),
+            authority_cache: AuthorityCache::default(),
         };
         assert!(guard.check().is_err());
         assert!(guard.revoked.load(std::sync::atomic::Ordering::Acquire));
