@@ -125,11 +125,26 @@ int32_t dmesh_doca_probe(struct dmesh_doca_probe_report *report)
 		return DOCA_ERROR_NOT_FOUND;
 	}
 
-	result = doca_devinfo_get_pci_addr_str(dev_list[0], report->first_device_pci);
+	/* The device this proxy is configured for (LINKERD2_PROXY_DOCA_DEV_PCI_ADDR), not the
+	 * list's first: on a shared DPU the first function may belong to another tenant. */
+	uint32_t pick = 0;
+	const char *want = getenv("LINKERD2_PROXY_DOCA_DEV_PCI_ADDR");
+	if (want != NULL && *want != '\0') {
+		uint8_t same = 0;
+		for (pick = 0; pick < nb_devs; pick++)
+			if (doca_devinfo_is_equal_pci_addr(dev_list[pick], want, &same) == DOCA_SUCCESS && same)
+				break;
+		if (pick == nb_devs) {
+			doca_devinfo_destroy_list(dev_list);
+			return DOCA_ERROR_NOT_FOUND;
+		}
+	}
+
+	result = doca_devinfo_get_pci_addr_str(dev_list[pick], report->first_device_pci);
 	if (result != DOCA_SUCCESS)
 		copy_str(report->first_device_pci, sizeof(report->first_device_pci), "<unknown>");
 
-	result = doca_dev_open(dev_list[0], &dev);
+	result = doca_dev_open(dev_list[pick], &dev);
 	report->open_status = result;
 	if (result != DOCA_SUCCESS) {
 		doca_devinfo_destroy_list(dev_list);
