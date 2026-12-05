@@ -107,6 +107,21 @@ impl retry::Policy for RetryPolicy {
         if let Some(classify) = src.get::<classify::Response>().cloned() {
             dst.insert(classify);
         }
+        #[cfg(feature = "doca")]
+        {
+            if let Some(policy) = src.get::<http::conn_wrap::EndpointPolicy>().cloned() {
+                dst.insert(policy);
+            }
+            if let Some(origin) = src.get::<std::sync::Arc<dmesh_doca::PeerOrigin>>().cloned() {
+                dst.insert(origin);
+            }
+            if let Some(original) = src
+                .get::<dmesh_doca::origin::OriginalDestination>()
+                .cloned()
+            {
+                dst.insert(original);
+            }
+        }
     }
 }
 

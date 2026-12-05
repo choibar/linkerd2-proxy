@@ -264,9 +264,9 @@ impl Config {
             policies.limits,
         );
 
-        // One inbound policy store per destination workload, built on first
-        // use: this proxy is the inbound enforcement point of every
-        // destination its DMA path serves (see `dmesh::inbound_workloads_from_env`).
+        // An inbound policy store for a destination's workload: this proxy is
+        // the inbound enforcement point of every destination its DMA path
+        // serves (see `dmesh::dst_pods`).
         #[cfg(feature = "doca")]
         let dmesh_workload_policies: std::sync::Arc<
             dyn Fn(
@@ -358,51 +358,93 @@ impl Config {
 
         // Inbound authorization lookup for the fused dmesh authz gate: a closure
         // over the inbound policy client so `dmesh::serve` can enforce the
-        // destination's AuthorizationPolicy per connection.
+        // selected destination's AuthorizationPolicy per HTTP request.
         #[cfg(feature = "doca")]
         let dmesh_policies: dmesh::DmeshGetPolicy = {
-            let p = inbound_policies.clone();
+            let own = inbound_policies.clone();
             let workloads = dmesh::inbound_workloads_from_env();
-            let stores = std::sync::Mutex::new(std::collections::HashMap::<
-                std::sync::Arc<str>,
-                std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
-            >::new());
+            // The policy controller keeps a pod's policy under the pod's
+            // workload and port, not under the Service a flow dialed.
+            let pods = dmesh::dst_pods(dst.profiles.clone(), dst.resolve.clone());
+            // Per destination, the store of its current workload: a rollout
+            // replaces it, so the old pod's policy watches end with it.
+            let stores = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                (OrigDstAddr, Option<std::sync::Arc<str>>),
+                (
+                    std::sync::Arc<str>,
+                    std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
+                ),
+            >::new()));
             std::sync::Arc::new(
-                move |dst: OrigDstAddr, node_workload: Option<(String, String)>| {
-                    if let Some((uid, workload)) = node_workload {
-                        let key: std::sync::Arc<str> = format!("{uid}:{workload}").into();
-                        let mut stores = stores.lock().expect("node policy stores");
-                        if stores.len() >= 128 && !stores.contains_key(&key) {
-                            if let Some(key) = stores.keys().next().cloned() {
-                                stores.remove(&key);
+                move |dst: OrigDstAddr,
+                      selected_workload: Option<dmesh::DmeshPolicyWorkload>|
+                      -> dmesh::DmeshPolicyFuture {
+                    // An entry in DMESH_INBOUND_WORKLOADS wins over the discovered pod.
+                    // Signed node bindings must always use the verified Pod workload.
+                    // Environment overrides remain available for ordinary DMA paths.
+                    let binding = selected_workload.as_ref().and_then(|w| w.binding.clone());
+                    let listed = if binding.is_some() {
+                        None
+                    } else {
+                        workloads.get(&dst.ip()).cloned()
+                    };
+                    // An endpoint chosen by routing/LB already identifies the exact
+                    // Pod and endpoint port. Never resolve the Service a second time.
+                    let pod = selected_workload
+                        .map(|selected| dmesh::DstPod::Pod(dst, selected.workload));
+                    let lookup = if pod.is_none() { Some(pods(dst)) } else { None };
+                    let (own, stores, new_store) =
+                        (own.clone(), stores.clone(), dmesh_workload_policies.clone());
+                    Box::pin(async move {
+                        let resolved = match pod {
+                            Some(pod) => pod,
+                            None => lookup.expect("destination lookup").await,
+                        };
+                        let (pod, discovered) = match resolved {
+                            dmesh::DstPod::Pod(pod, workload) => (pod, Some(workload)),
+                            dmesh::DstPod::Unmeshed if listed.is_none() => {
+                                return dmesh::DmeshInbound::Unmeshed
                             }
-                        }
-                        let store = stores
-                            .entry(key)
-                            .or_insert_with(|| {
-                                tracing::info!(service=%dst,policy_workload=%workload,"node inbound policy watch");
-                                dmesh_workload_policies(workload.into())
-                            })
-                            .clone();
-                        return inbound::policy::GetPolicy::get_policy(&store, dst);
-                    }
-                    match workloads.get(&dst.ip()) {
-                        Some(workload) => {
-                            let store = stores
-                                .lock()
-                                .expect("policy stores")
-                                .entry(workload.clone())
-                                .or_insert_with(|| dmesh_workload_policies(workload.clone()))
-                                .clone();
-                            inbound::policy::GetPolicy::get_policy(&store, dst)
-                        }
-                        None => inbound::policy::GetPolicy::get_policy(&p, dst),
-                    }
+                            dmesh::DstPod::Unknown if listed.is_none() => {
+                                return dmesh::DmeshInbound::Unknown
+                            }
+                            dmesh::DstPod::Unmeshed | dmesh::DstPod::Unknown => (dst, None),
+                        };
+                        let Some(workload) = listed.or(discovered) else {
+                            return dmesh::DmeshInbound::Policy(
+                                inbound::policy::GetPolicy::get_policy(&own, dst),
+                            );
+                        };
+                        let store = {
+                            let mut stores = stores.lock().expect("policy stores");
+                            let key = (dst, binding);
+                            match stores.get(&key) {
+                                Some((current, store)) if *current == workload => store.clone(),
+                                _ => {
+                                    // Bound watches retained by shared-node routing stacks.
+                                    if key.1.is_some() && stores.len() >= 128 {
+                                        if let Some(old) =
+                                            stores.keys().find(|k| k.1.is_some()).cloned()
+                                        {
+                                            stores.remove(&old);
+                                        }
+                                    }
+                                    tracing::info!(policy_dst=%pod,service_binding=?key.1,policy_workload=%workload,"dmesh inbound policy watch");
+                                    let store = new_store(workload.clone());
+                                    stores.insert(key, (workload, store.clone()));
+                                    store
+                                }
+                            }
+                        };
+                        dmesh::DmeshInbound::Policy(inbound::policy::GetPolicy::get_policy(
+                            &store, pod,
+                        ))
+                    })
                 },
             )
         };
 
-        // The inbound role of each DMA connection's HTTP service.
+        // The inbound role of each selected endpoint's HTTP service.
         #[cfg(feature = "doca")]
         let dmesh_http_wrap: dmesh::DmeshHttpWrap = {
             let metrics = inbound_metrics.http_authz.clone();

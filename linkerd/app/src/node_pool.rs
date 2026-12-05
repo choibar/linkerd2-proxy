@@ -1,6 +1,6 @@
 //! Request-specific inbound role for a shared native node H2. The destination
 //! is fixed by signed UID placement; this adapter never runs replica discovery.
-use crate::dmesh::{DmeshGetPolicy, DmeshHttpWrap, DmeshTarget};
+use crate::dmesh::{DmeshGetPolicy, DmeshHttpWrap, DmeshInbound, DmeshPolicyWorkload, DmeshTarget};
 use dmesh_doca::{
     node_pool::Incoming,
     node_pool_http::{self, HostBackends, Verified},
@@ -31,29 +31,40 @@ pub(crate) fn install(worker: usize, get_policy: DmeshGetPolicy, wrap: DmeshHttp
                         "{{\"ns\":\"{}\",\"pod\":\"{}\"}}",
                         verified.destination.namespace, verified.destination_name
                     );
-                    let mut policy = get_policy(
-                        OrigDstAddr(verified.service_addr),
-                        // Service IP is the policy address and Service UID scopes
-                        // its lifetime. The controller's inbound API still needs
-                        // the actual selected Pod's namespace/name and port.
-                        Some((
+                    let selected = DmeshPolicyWorkload {
+                        workload: workload.into(),
+                        binding: Some(
                             format!(
                                 "{}:{}:{}",
                                 verified.service_uid,
                                 verified.service_addr,
                                 verified.destination.uid
-                            ),
-                            workload,
-                        )),
-                    );
+                            )
+                            .into(),
+                        ),
+                    };
                     // Node stores start denied. A real destination policy must arrive;
                     // the proxy's own startup/default policy never authorizes this RPC.
-                    tokio::time::timeout(Duration::from_secs(5), async {
+                    let policy = tokio::time::timeout(Duration::from_secs(5), async {
+                        let DmeshInbound::Policy(mut policy) = get_policy(
+                            // Service identity remains in the binding; inbound
+                            // policy belongs to the selected Pod and targetPort.
+                            OrigDstAddr(verified.binding.registration.address),
+                            Some(selected),
+                        )
+                        .await
+                        else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "verified node destination has no Pod inbound policy",
+                            )
+                            .into());
+                        };
                         while !policy.http_ready() {
                             verified.check()?;
                             policy.changed().await;
                         }
-                        Ok::<_, Error>(())
+                        Ok::<_, Error>(policy)
                     })
                     .await??;
                     verified.check()?;

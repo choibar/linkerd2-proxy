@@ -763,7 +763,7 @@ pub fn hold_response(
 mod tests {
     use super::*;
     #[test]
-    fn verified_policy_address_is_service_ip_while_backend_keeps_pod_ip() {
+    fn verified_keeps_service_identity_separate_from_pod_endpoint() {
         let mut raw: RawRpc = unsafe { std::mem::zeroed() };
         fn set(dst: &mut [c_char], value: &str) {
             for (dst, src) in dst.iter_mut().zip(value.bytes()) {
@@ -776,10 +776,12 @@ mod tests {
             "22222222-2222-2222-2222-222222222222",
         );
         set(&mut raw.service_uid, "55555555-5555-5555-5555-555555555555");
+        set(&mut raw.destination.namespace, "backend-ns");
+        set(&mut raw.destination.name, "backend-pod");
         raw.destination.ip = u32::from_ne_bytes([10, 1, 0, 1]);
         raw.vip = u32::from_ne_bytes([10, 96, 0, 1]);
         raw.port = 8080;
-        raw.vip_port = 8080;
+        raw.vip_port = 80;
         raw.session = 1;
         raw.epoch = 1;
         raw.generation = 1;
@@ -791,12 +793,14 @@ mod tests {
             authority_cache: AuthorityCache::default(),
         }))
         .unwrap();
-        assert_eq!(v.service_addr, "10.96.0.1:8080".parse().unwrap());
+        assert_eq!(v.service_addr, "10.96.0.1:80".parse().unwrap());
         assert_eq!(
             v.binding.registration.address,
             "10.1.0.1:8080".parse().unwrap()
         );
         assert_eq!(v.service_uid, "55555555-5555-5555-5555-555555555555");
+        assert_eq!(v.destination.namespace.as_ref(), "backend-ns");
+        assert_eq!(v.destination_name, "backend-pod");
     }
     use tokio::sync::oneshot;
 

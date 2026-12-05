@@ -145,6 +145,30 @@ where
         if let Some(classify) = req.extensions().get::<classify::Response>().cloned() {
             clone.extensions_mut().insert(classify);
         }
+        #[cfg(feature = "doca")]
+        {
+            if let Some(policy) = req
+                .extensions()
+                .get::<super::conn_wrap::EndpointPolicy>()
+                .cloned()
+            {
+                clone.extensions_mut().insert(policy);
+            }
+            if let Some(origin) = req
+                .extensions()
+                .get::<Arc<dmesh_doca::PeerOrigin>>()
+                .cloned()
+            {
+                clone.extensions_mut().insert(origin);
+            }
+            if let Some(original) = req
+                .extensions()
+                .get::<dmesh_doca::origin::OriginalDestination>()
+                .cloned()
+            {
+                clone.extensions_mut().insert(original);
+            }
+        }
 
         Some(clone)
     }

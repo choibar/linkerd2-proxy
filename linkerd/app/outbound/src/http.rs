@@ -19,6 +19,8 @@ mod endpoint;
 #[cfg(feature = "doca")]
 mod dmesh_pool;
 #[cfg(feature = "doca")]
+mod dmesh_policy;
+#[cfg(feature = "doca")]
 mod dmesh_origin;
 #[cfg(feature = "doca")]
 mod dmesh_remote_pool;
