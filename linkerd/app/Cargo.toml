@@ -40,4 +40,5 @@ tower = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+linkerd-app-inbound = { path = "./inbound", features = ["test-util"] }
 tempfile = "3"
