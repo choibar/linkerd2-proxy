@@ -114,7 +114,20 @@ fn main() {
             &server_name,
             num_workers,
         ) {
-            Ok(workers) => workers,
+            Ok(workers) => {
+                // DMESH_NETNS=/run/netns/<name>: the rest of the proxy (its
+                // runtime, listeners and connections) in that namespace; DOCA
+                // is open already, and the device stays in the root namespace.
+                if let Some(netns) = std::env::var_os("DMESH_NETNS") {
+                    let netns = netns.to_string_lossy();
+                    if let Err(error) = dmesh_doca::enter_netns(&netns) {
+                        eprintln!("DMESH_NETNS={netns}: {error}");
+                        std::process::exit(1);
+                    }
+                    info!(%netns, "network namespace entered after DOCA initialization");
+                }
+                workers
+            }
             Err(error) => {
                 eprintln!("DOCA dispatcher initialization failure: {error}");
                 std::process::exit(1);

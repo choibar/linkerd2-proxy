@@ -297,6 +297,17 @@ unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+/// Moves the calling thread into the network namespace at `path`
+/// (`/run/netns/<name>`). Threads it creates afterwards start there too.
+pub fn enter_netns(path: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let ns = std::fs::File::open(path)?;
+    if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// CPUs currently allowed for this thread, in descending order. Respect taskset
 /// and offline CPUs when assigning one sharded runtime per core.
 pub fn allowed_worker_cores() -> std::io::Result<Vec<usize>> {
