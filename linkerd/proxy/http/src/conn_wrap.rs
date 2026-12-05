@@ -11,11 +11,12 @@ use crate::BoxBody;
 use linkerd_error::Error;
 use linkerd_stack::Service;
 use std::{
+    cell::Cell,
     future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use tower::{util::BoxCloneService, ServiceExt};
 
@@ -25,12 +26,73 @@ pub type BoxHttp = BoxCloneService<http::Request<BoxBody>, http::Response<BoxBod
 /// Wraps the HTTP service of one connection.
 pub type Wrap = Arc<dyn Fn(BoxHttp) -> BoxHttp + Send + Sync + 'static>;
 
-/// Request-local DMA authorization, invoked after routing selects an endpoint.
-/// The optional workload comes from that endpoint's discovery metadata.
+/// A response on its way.
+pub type HttpFuture = Pin<Box<dyn Future<Output = Result<http::Response<BoxBody>, Error>> + Send>>;
+
+/// Request-local DMA authorization, invoked after routing selects an endpoint,
+/// with the endpoint's address, the workload from its discovery metadata, an id
+/// of its transport service (the same for as long as that service lives, so a
+/// caller may keep what it found for the endpoint), a maker of handles of that
+/// transport (for a wrapper the caller keeps) and the request. It hands the
+/// request back when the endpoint has no inbound role, for the caller to send
+/// on its own transport, and otherwise answers it.
 #[derive(Clone)]
 pub struct EndpointPolicy(
-    pub Arc<dyn Fn(SocketAddr, Option<Arc<str>>, BoxHttp) -> BoxHttp + Send + Sync>,
+    #[allow(clippy::type_complexity)]
+    pub Arc<
+        dyn Fn(
+                SocketAddr,
+                Option<Arc<str>>,
+                usize,
+                &dyn Fn() -> BoxHttp,
+                http::Request<BoxBody>,
+            ) -> Result<HttpFuture, http::Request<BoxBody>>
+            + Send
+            + Sync,
+    >,
 );
+
+thread_local! {
+    static PROBING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the readiness poll under way comes from [`call_now`]: no waker is
+/// behind it and the service may not be polled again, so a service shared
+/// between handles must neither queue for nor keep its lock.
+pub fn probing() -> bool {
+    PROBING.with(Cell::get)
+}
+
+/// Calls `svc` in place when it is ready now, as the HTTP server calls a
+/// connection's service, so a service kept across requests is used without
+/// being cloned; otherwise hands the request back.
+pub fn call_now<S, Req>(svc: &mut S, req: Req) -> Result<S::Future, Req>
+where
+    S: tower::Service<Req>,
+{
+    let ready = {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PROBING.with(|p| p.set(self.0));
+            }
+        }
+        let _restore = Restore(PROBING.with(|p| p.replace(true)));
+        // Unconstrained, as the server's in-place call: a spent coop budget
+        // must not read as not ready.
+        let mut probe = std::pin::pin!(tokio::task::unconstrained(std::future::poll_fn(
+            |cx| Poll::Ready(svc.poll_ready(cx))
+        )));
+        match probe.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(ready) => ready,
+            Poll::Pending => unreachable!("poll_fn is always ready"),
+        }
+    };
+    match ready {
+        Poll::Ready(Ok(())) => Ok(svc.call(req)),
+        _ => Err(req),
+    }
+}
 
 pub type OpaqueAuthorization =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> + Send + Sync>;
