@@ -335,7 +335,7 @@ impl Config {
 
         // Inbound authorization lookup for the fused dmesh authz gate: a closure
         // over the inbound policy client so `dmesh::serve` can enforce the
-        // destination's AuthorizationPolicy per connection.
+        // selected destination's AuthorizationPolicy per HTTP request.
         #[cfg(feature = "doca")]
         let dmesh_policies: dmesh::DmeshGetPolicy = {
             let own = inbound_policies.clone();
@@ -352,18 +352,22 @@ impl Config {
                     std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
                 ),
             >::new()));
-            std::sync::Arc::new(move |dst: OrigDstAddr| -> dmesh::DmeshPolicyFuture {
+            std::sync::Arc::new(move |dst: OrigDstAddr, selected_workload: Option<std::sync::Arc<str>>| -> dmesh::DmeshPolicyFuture {
                 // An entry in DMESH_INBOUND_WORKLOADS wins over the discovered pod.
                 let listed = workloads.get(&dst.ip()).cloned();
-                let pod = pods(dst);
+                // An endpoint chosen by routing/LB already identifies the exact
+                // Pod and endpoint port. Never resolve the Service a second time.
+                let pod = selected_workload.map(|workload| dmesh::DstPod::Pod(dst, workload));
+                let lookup = if pod.is_none() { Some(pods(dst)) } else { None };
                 let (own, stores, new_store) =
                     (own.clone(), stores.clone(), dmesh_workload_policies.clone());
                 Box::pin(async move {
-                    let (pod, discovered) = match pod.await {
+                    let resolved = match pod {
+                        Some(pod) => pod,
+                        None => lookup.expect("destination lookup").await,
+                    };
+                    let (pod, discovered) = match resolved {
                         dmesh::DstPod::Pod(pod, workload) => (pod, Some(workload)),
-                        // A pod IP carries its pod's port; its policy is looked
-                        // up under the proxy's own workload.
-                        dmesh::DstPod::PodIp => (dst, None),
                         dmesh::DstPod::Unmeshed if listed.is_none() => {
                             return dmesh::DmeshInbound::Unmeshed
                         }
@@ -393,7 +397,7 @@ impl Config {
             })
         };
 
-        // The inbound role of each DMA connection's HTTP service.
+        // The inbound role of each selected endpoint's HTTP service.
         #[cfg(feature = "doca")]
         let dmesh_http_wrap: dmesh::DmeshHttpWrap = {
             let metrics = inbound_metrics.http_authz.clone();

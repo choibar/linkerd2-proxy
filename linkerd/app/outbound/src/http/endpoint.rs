@@ -102,6 +102,8 @@ impl<T> Outbound<svc::ArcNewHttp<T, http::BoxBody>> {
                 .arc_new_http();
             #[cfg(feature = "doca")]
             let inner = inner.push(svc::layer::mk(super::dmesh_pool::NewPool::new)).arc_new_http();
+            #[cfg(feature = "doca")]
+            let inner = inner.push(svc::layer::mk(super::dmesh_policy::NewPolicy)).arc_new_http();
             inner
                 // Tear down server connections when a peer proxy generates a
                 // response with the `l5d-proxy-connection: close` header. This
