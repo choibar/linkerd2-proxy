@@ -11,21 +11,29 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use dmesh_doca::{dmesh_io_pair, DmeshEvent, DmeshIo, FlowId, Registrar};
+use futures::StreamExt;
 use linkerd_app_core::{
-    identity,
-    proxy::http,
+    identity, profiles,
+    proxy::{
+        api_resolve::{ConcreteAddr, Metadata},
+        core::{Resolve, Update},
+        http,
+    },
     svc::{self, NewService, Param, ServiceExt},
     tls,
     transport::addrs::{AddrPair, ClientAddr, OrigDstAddr, Remote, ServerAddr},
-    Conditional,
+    Conditional, Error,
 };
-use linkerd_app_inbound::policy::{dmesh_connection_authorized, AllowPolicy};
+use linkerd_app_inbound::policy::AllowPolicy;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, debug_span, info, warn, Instrument};
+
+mod endpoint_policy;
 
 /// Counts each DMA client connection's retired instructions with its poll
 /// time; `read` returns the calling thread's instruction count.
@@ -94,7 +102,12 @@ impl From<&FlowId> for DmeshTarget {
     fn from(flow: &FlowId) -> Self {
         // Parse the attested workload string into a mesh identity; an empty or
         // malformed workload yields no identity (unauthenticated).
-        let client_id = if flow.workload.is_empty() {
+        let client_id = if let Some(origin) = &flow.origin {
+            let domain = std::env::var("DPUMESH_IDENTITY_TRUST_DOMAIN")
+                .unwrap_or_else(|_| "linkerd.cluster.local".to_string());
+            identity::Id::from_str(&format!("{}.{}.serviceaccount.identity.{}",
+                origin.service_account, origin.namespace, domain)).ok().map(tls::ClientId)
+        } else if flow.workload.is_empty() {
             None
         } else {
             identity::Id::from_str(&flow.workload)
@@ -109,18 +122,33 @@ impl From<&FlowId> for DmeshTarget {
     }
 }
 
-/// Looks up the destination's inbound authorization policy by original
-/// destination address. A closure over the inbound policy client, so the fused
-/// authz gate can enforce it without threading a concrete `GetPolicy` type.
-pub type DmeshGetPolicy = Arc<dyn Fn(OrigDstAddr) -> AllowPolicy + Send + Sync>;
+/// Looks up inbound policy by the selected endpoint and, when available, its
+/// Pod workload from discovery. The original Service address remains the
+/// outbound routing key; it is not used as the selected Pod's policy address.
+pub type DmeshGetPolicy =
+    Arc<dyn Fn(OrigDstAddr, Option<Arc<str>>) -> DmeshPolicyFuture + Send + Sync>;
+
+/// A destination's inbound authorization policy, once its pod is known (see
+/// [`dst_pods`]).
+pub type DmeshPolicyFuture = Pin<Box<dyn Future<Output = DmeshInbound> + Send>>;
+
+/// The inbound role a DMA connection gets from its destination.
+pub enum DmeshInbound {
+    /// The destination pod's inbound policy.
+    Policy(AllowPolicy),
+    /// The destination is outside the mesh, which has no inbound policy.
+    Unmeshed,
+    /// The destination's pod could not be learned: the connection is refused.
+    Unknown,
+}
 
 /// Builds the inbound role of one connection's HTTP service (access log,
 /// request authorization, local rate limit) from its target and the
 /// destination's inbound policy; see `linkerd_app_inbound::fused`.
 pub type DmeshHttpWrap = Arc<dyn Fn(&DmeshTarget, AllowPolicy) -> http::conn_wrap::Wrap + Send + Sync>;
 
-/// The destinations whose inbound policy belongs to another workload than the
-/// proxy's own: `DMESH_INBOUND_WORKLOADS` names a file with one
+/// The destinations whose inbound policy workload is given instead of the pod
+/// [`dst_pods`] discovers: `DMESH_INBOUND_WORKLOADS` names a file with one
 /// `<destination IPv4> <policy workload>` pair per line, the workload as the
 /// policy controller takes it (`{"ns":"<namespace>","pod":"<pod>"}`). A sidecar
 /// asks for the policy of the one pod it runs in; this proxy is the inbound
@@ -133,7 +161,7 @@ pub fn inbound_workloads_from_env() -> std::collections::HashMap<std::net::IpAdd
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) => {
-            warn!(?path, %error, "DMESH_INBOUND_WORKLOADS is unreadable; every destination uses the proxy's own workload");
+            warn!(?path, %error, "DMESH_INBOUND_WORKLOADS is unreadable; no destination's workload is overridden");
             return map;
         }
     };
@@ -156,12 +184,174 @@ pub fn inbound_workloads_from_env() -> std::collections::HashMap<std::net::IpAdd
     map
 }
 
-/// Serve DMA connections through the FUSED inbound-authz + outbound stack until
-/// the event stream ends or shutdown is signalled. Each connection is gated by
-/// the destination's inbound `AuthorizationPolicy` (the inbound role) using the
-/// source identity carried in the flow, then served by the outbound stack
-/// (routing/LB) — one L7 pass, no extra h2 termination. `outbound` is an
-/// `ArcNewTcp<DmeshTarget, DmeshIo>`; `get_policy` resolves the inbound policy.
+/// Maps a flow's original destination to its destination pod, the workload and
+/// port the policy controller keeps the pod's inbound policy under. A client
+/// dials a Service (`ClusterIP:port`); its pods serve the Service's
+/// `targetPort`, the port of the endpoints the destination service resolves for
+/// the Service's name (its profile's logical address), and each endpoint is
+/// labelled with its pod's namespace and name. An address without a logical
+/// name is a pod IP, whose profile endpoint is a pod and which already carries
+/// the pod's port, or an address outside the mesh. An address is watched from
+/// the first flow to it; a destination whose pod is not known in time (waited
+/// for as briefly as the policy in [`serve`]) or whose lookup failed is
+/// unknown. A lookup whose watch has ended is redone by a later flow: at once
+/// when it failed, after [`RELOOKUP`] otherwise, so a Service the destination
+/// service did not know yet at the first flow is not taken for outside the
+/// mesh for good.
+pub fn dst_pods<P, R>(
+    profiles: P,
+    resolve: R,
+) -> impl Fn(OrigDstAddr) -> DstPodFuture + Send + Sync
+where
+    P: profiles::GetProfile<Error = Error>,
+    R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
+{
+    let pods = std::sync::Mutex::new(std::collections::HashMap::new());
+    move |dst: OrigDstAddr| -> DstPodFuture {
+        let mut rx = {
+            let mut pods = pods.lock().expect("destination pods");
+            let (since, rx) = pods.entry(dst).or_insert_with(|| {
+                (std::time::Instant::now(), watch_pod(profiles.clone(), resolve.clone(), dst))
+            });
+            let ended = rx.has_changed().is_err();
+            if ended && (matches!(*rx.borrow(), Lookup::Failed) || since.elapsed() >= RELOOKUP) {
+                *since = std::time::Instant::now();
+                *rx = watch_pod(profiles.clone(), resolve.clone(), dst);
+            }
+            rx.clone()
+        };
+        Box::pin(async move {
+            let wait = std::time::Duration::from_millis(500);
+            let lookup = match tokio::time::timeout(
+                wait,
+                rx.wait_for(|lookup| !matches!(lookup, Lookup::Pending)),
+            )
+            .await
+            {
+                Ok(Ok(lookup)) => lookup.clone(),
+                _ => Lookup::Failed,
+            };
+            match lookup {
+                Lookup::Pod(port, workload) => {
+                    DstPod::Pod(OrigDstAddr(SocketAddr::new(dst.ip(), port)), workload)
+                }
+                Lookup::Unmeshed => DstPod::Unmeshed,
+                Lookup::Pending | Lookup::Failed => DstPod::Unknown,
+            }
+        })
+    }
+}
+
+/// What the destination service tells about a flow's destination; see
+/// [`dst_pods`].
+pub enum DstPod {
+    /// A pod behind a Service: the address and workload its policy is kept under.
+    Pod(OrigDstAddr, Arc<str>),
+    /// An address outside the mesh.
+    Unmeshed,
+    /// Not known in time, or the lookup failed.
+    Unknown,
+}
+
+type DstPodFuture = Pin<Box<dyn Future<Output = DstPod> + Send>>;
+
+/// How long the answer of an ended lookup is kept; see [`dst_pods`].
+const RELOOKUP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The state of one destination's lookup; see [`watch_pod`].
+#[derive(Clone)]
+enum Lookup {
+    Pending,
+    /// The port and policy workload of one of the Service's endpoints.
+    Pod(u16, Arc<str>),
+    Unmeshed,
+    Failed,
+}
+
+/// Watches the port and policy workload of one of `dst`'s endpoints (pods
+/// behind one Service share their policy); see [`dst_pods`].
+fn watch_pod<P, R>(mut profiles: P, resolve: R, dst: OrigDstAddr) -> watch::Receiver<Lookup>
+where
+    P: profiles::GetProfile<Error = Error>,
+    R: Resolve<ConcreteAddr, Endpoint = Metadata, Error = Error>,
+{
+    let (tx, rx) = watch::channel(Lookup::Pending);
+    tokio::spawn(async move {
+        let profile = match profiles.get_profile(profiles::LookupAddr(dst.0.into())).await {
+            Ok(Some(profile)) => profile,
+            // The destination service rejects the address.
+            Ok(None) => {
+                tx.send_replace(Lookup::Unmeshed);
+                return;
+            }
+            Err(_) => {
+                tx.send_replace(Lookup::Failed);
+                return;
+            }
+        };
+        let Some(profiles::LogicalAddr(service)) = profile.logical_addr() else {
+            let pod = profile.endpoint().and_then(|(_, meta)| pod_workload(&meta));
+            tx.send_replace(match pod {
+                Some(workload) => Lookup::Pod(dst.port(), workload),
+                None => Lookup::Unmeshed,
+            });
+            return;
+        };
+        let Ok(endpoints) = resolve.resolve(ConcreteAddr(service.clone())).await else {
+            tx.send_replace(Lookup::Failed);
+            return;
+        };
+        let mut endpoints = std::pin::pin!(endpoints);
+        // The current endpoints, so a removed pod is not kept while others remain.
+        let mut pods = std::collections::BTreeMap::new();
+        while let Some(Ok(update)) = endpoints.next().await {
+            match update {
+                Update::Reset(addrs) => {
+                    pods.clear();
+                    pods.extend(addrs.into_iter().map(|(addr, meta)| (addr, pod_workload(&meta))));
+                }
+                Update::Add(addrs) => {
+                    pods.extend(addrs.into_iter().map(|(addr, meta)| (addr, pod_workload(&meta))));
+                }
+                Update::Remove(addrs) => {
+                    for addr in &addrs {
+                        pods.remove(addr);
+                    }
+                }
+                Update::DoesNotExist => pods.clear(),
+            }
+            // With no endpoints left the last pod stays: its successor most
+            // likely shares its policy.
+            if let Some((addr, workload)) = pods.iter().next() {
+                debug!(%dst, %service, port = addr.port(), ?workload, "dmesh inbound policy pod");
+                tx.send_replace(match workload {
+                    Some(workload) => Lookup::Pod(addr.port(), workload.clone()),
+                    // A Service whose endpoints are not pods.
+                    None => Lookup::Unmeshed,
+                });
+            }
+        }
+        if matches!(*tx.borrow(), Lookup::Pending) {
+            tx.send_replace(Lookup::Failed);
+        }
+    });
+    rx
+}
+
+/// The policy workload of an endpoint's pod, from the `namespace` and `pod`
+/// labels the destination service gives it (Kubernetes names need no JSON
+/// escaping); `None` for an endpoint that is not a pod.
+fn pod_workload(meta: &Metadata) -> Option<Arc<str>> {
+    let labels = meta.labels();
+    let (ns, pod) = (labels.get("namespace")?, labels.get("pod")?);
+    Some(format!(r#"{{"ns":"{ns}","pod":"{pod}"}}"#).into())
+}
+
+/// Serve DMA connections through outbound policy and routing/LB, then enforce
+/// the selected Pod's inbound policy on each HTTP request before the backend.
+/// Source identity is request-local even when endpoints/H2 are shared. Opaque
+/// traffic retains its connection-level authorization. `outbound` is an
+/// `ArcNewTcp<DmeshTarget, DmeshIo>`; no extra HTTP termination is introduced.
 pub async fn serve<N>(
     mut events: mpsc::UnboundedReceiver<DmeshEvent>,
     registrar: Registrar,
@@ -170,10 +360,11 @@ pub async fn serve<N>(
     http_wrap: DmeshHttpWrap,
     shutdown: impl Future,
 ) where
-    N: NewService<DmeshTarget, Service = svc::BoxTcp<DmeshIo>> + Send + 'static,
+    N: NewService<DmeshTarget, Service = svc::BoxTcp<DmeshIo>> + Send + Sync + 'static,
 {
     tokio::pin!(shutdown);
     let backend_owner = dmesh_doca::backend::new_owner();
+    let mut peers = dmesh_doca::peer::accept(dmesh_doca::backend::current_worker());
     // slot -> published backend address, so ConnClosed can unpublish it.
     let mut backend_slots: std::collections::HashMap<usize, SocketAddr> =
         std::collections::HashMap::new();
@@ -188,6 +379,10 @@ pub async fn serve<N>(
     loop {
         let ev = tokio::select! {
             _ = &mut shutdown => return,
+            Some(peer) = peers.recv() => {
+                serve_flow(peer.flow, peer.io, &outbound, &get_policy, &http_wrap).await;
+                continue;
+            },
             ev = events.recv() => match ev {
                 Some(ev) => ev,
                 None => return,
@@ -254,50 +449,36 @@ pub async fn serve<N>(
                 }
 
                 let target = DmeshTarget::from(&flow);
-
-                // INBOUND role: enforce the destination's authorization policy
-                // at the connection level before applying outbound routing.
-                // The source identity is carried in the target's server-tls
-                // param (pre-attested; no mTLS handshake). Deny → close the
-                // connection (h2 reset) without serving.
-                //
-                // get_policy returns a watch seeded with the startup default and
-                // updated asynchronously once discovery responds; wait briefly
-                // for the discovered policy so the decision isn't made against
-                // the default. (Bounded so a connection is never blocked long.)
-                let mut policy = get_policy(target.param());
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed())
-                        .await;
-                let tls: tls::ConditionalServerTls = target.param();
-                let client: Remote<ClientAddr> = target.param();
-                if !dmesh_connection_authorized(&policy, client, &tls) {
-                    info!(
-                        slot, src = %flow.src, dst = %flow.dst,
-                        server = ?policy.server_label(),
-                        "dmesh inbound authz DENIED; closing connection"
-                    );
-                    // Dropping `io` closes the connection; the driver tears the
-                    // slot down. (`handle` was registered so teardown is clean.)
-                    drop(io);
+                if flow.origin.is_some() && target.client_id().is_none() {
+                    warn!("verified Pod identity could not be mapped to the configured mesh trust domain");
                     continue;
                 }
 
+                // HTTP policy runs at the endpoint selected by outbound routing/LB.
+                // Non-HTTP traffic retains its connection authorization gate.
+                let (wrap, opaque) = endpoint_policy::wrappers(
+                    target.clone(), get_policy.clone(), http_wrap.clone(),
+                );
                 let span = debug_span!("dmesh", slot, src = %flow.src, orig_dst = %flow.dst);
-                // The rest of the inbound role runs per request, around this
-                // connection's HTTP service.
-                let wrap = http_wrap(&target, policy);
-                let svc = outbound.new_service(target);
+                let svc = dmesh_doca::origin::sync_scope(flow.origin.clone(), || {
+                    outbound.new_service(target)
+                });
                 let (signal, drain) = watch::channel(false);
                 migrations.insert(slot, signal);
+                let conn = async move {
+                    match svc.oneshot(io).await {
+                        Ok(()) => debug!("dmesh connection closed"),
+                        Err(error) => debug!(%error, "dmesh connection failed"),
+                    }
+                };
                 let serve = http::conn_drain::scope(
                     drain,
-                    http::conn_wrap::scope(wrap, async move {
-                        match svc.oneshot(io).await {
-                            Ok(()) => debug!("dmesh connection closed"),
-                            Err(error) => debug!(%error, "dmesh connection failed"),
-                        }
-                    }),
+                    dmesh_doca::origin::scope(
+                        flow.origin,
+                        http::conn_wrap::scope_opaque_authorization(
+                            opaque, http::conn_wrap::scope(wrap, conn),
+                        ),
+                    ),
                 );
                 if http::flow_stats::enabled() {
                     // Count this connection's requests, CPU and backend wait
@@ -336,4 +517,40 @@ pub async fn serve<N>(
             }
         }
     }
+}
+
+async fn serve_flow<N>(
+    flow: FlowId,
+    io: DmeshIo,
+    outbound: &N,
+    get_policy: &DmeshGetPolicy,
+    http_wrap: &DmeshHttpWrap,
+) where
+    N: NewService<DmeshTarget, Service = svc::BoxTcp<DmeshIo>> + Send + Sync + 'static,
+{
+    let target = DmeshTarget::from(&flow);
+    if flow.origin.is_some() && target.client_id().is_none() {
+        warn!("verified Pod identity could not be mapped to the configured mesh trust domain");
+        return;
+    }
+    let (wrap, opaque) = endpoint_policy::wrappers(
+        target.clone(), get_policy.clone(), http_wrap.clone(),
+    );
+    let span = debug_span!("dmesh", src = %flow.src, orig_dst = %flow.dst);
+    let svc = dmesh_doca::origin::sync_scope(flow.origin.clone(), || outbound.new_service(target));
+    let conn = async move {
+        match svc.oneshot(io).await {
+            Ok(()) => debug!("dmesh connection closed"),
+            Err(error) => debug!(%error, "dmesh connection failed"),
+        }
+    };
+    tokio::spawn(
+        dmesh_doca::origin::scope(
+            flow.origin,
+            http::conn_wrap::scope_opaque_authorization(
+                opaque, http::conn_wrap::scope(wrap, conn),
+            ),
+        )
+        .instrument(span),
+    );
 }
