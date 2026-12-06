@@ -76,7 +76,6 @@ extern "C" {
         endpoint_port: u16,
         out: *mut RawRpc,
     ) -> i32;
-    fn peer_node_pool_lane_valid(w: *mut c_void, slot: u32, instance: u64) -> i32;
     fn peer_node_pool_rpc_source(
         w: *mut c_void,
         slot: u32,
@@ -95,9 +94,6 @@ extern "C" {
         src: *const c_char,
         dst: *const c_char,
         port: u16,
-        service_uid: *const c_char,
-        vip: u32,
-        vip_port: u16,
         out: *mut RawRpc,
     ) -> i32;
     fn peer_node_pool_rpc_authority_generation(r: *const RawRpc) -> u64;
@@ -120,11 +116,6 @@ pub fn managed(address: SocketAddr) -> bool {
         return false;
     };
     unsafe { peer_node_managed(u32::from_ne_bytes(a.ip().octets())) != 0 }
-}
-fn native_active(n: &NativeRef) -> bool {
-    n.thread == std::thread::current().id()
-        && n.alive.load(std::sync::atomic::Ordering::Acquire)
-        && unsafe { peer_node_pool_lane_valid(n.worker as *mut _, n.slot, n.instance) } != 0
 }
 /// Cache a successful validation only for the immutable snapshot it checked.
 /// The caller still checks registration revocation and native ownership on
@@ -164,7 +155,7 @@ impl Guard {
             return false;
         }
         let active = self.thread == std::thread::current().id()
-            && self.native.as_ref().is_none_or(native_active)
+            && self.native.as_ref().is_none_or(NativeRef::active)
             && self.authority_cache.active(
                 unsafe { peer_node_pool_rpc_authority_generation(&self.raw) },
                 || unsafe { peer_node_pool_rpc_validate(&self.raw) },
@@ -300,12 +291,11 @@ impl Incoming {
     /// registration. This grants no L7 permission: the caller must run policy.
     pub fn verify(&mut self) -> Result<Verified, Error> {
         let m = Metadata::take(self.request.headers_mut())?;
-        if !native_active(&self.native) {
+        if !self.native.active() {
             return Err(unavailable().into());
         }
         let src = CString::new(m.source.to_string())?;
         let dst = CString::new(m.destination.to_string())?;
-        let service = CString::new(m.service.to_string())?;
         let mut raw: RawRpc = unsafe { std::mem::zeroed() };
         if unsafe {
             peer_node_pool_rpc_destination(
@@ -315,9 +305,6 @@ impl Incoming {
                 src.as_ptr(),
                 dst.as_ptr(),
                 m.port.get(),
-                service.as_ptr(),
-                u32::from_ne_bytes(m.service_ip.octets()),
-                m.service_port.get(),
                 &mut raw,
             )
         } != 0
@@ -561,7 +548,7 @@ pub async fn request(
         return deliver(worker, v, request).await;
     }
     for client in node_pool::worker_clients(worker) {
-        if !native_active(&client.native) {
+        if !client.native.active() {
             continue;
         }
         let mut raw = unsafe { std::mem::zeroed() };
@@ -581,6 +568,7 @@ pub async fn request(
         {
             continue;
         }
+        let lane_slot = client.native.slot;
         let guard = Guard {
             raw,
             native: Some(client.native),
@@ -590,14 +578,11 @@ pub async fn request(
             authority_cache: AuthorityCache::default(),
         };
         let guard = Arc::new(guard);
-        tracing::debug!(worker,peer=%client.contract.peer_node,instance=client.instance,%original,%endpoint,source_uid=%origin.pod_uid,"node RPC fixed lane");
+        tracing::debug!(worker,peer=%client.contract.peer_node,instance=client.instance,%original,%endpoint,source_uid=%origin.pod_uid,lane_slot,remote_worker=client.remote_worker,"node RPC selected lane");
         Metadata {
             source: workload(&guard.raw.source)?.uid,
             destination: workload(&guard.raw.destination)?.uid,
             port: guard.raw.port.try_into()?,
-            service: text(&guard.raw.service_uid).parse()?,
-            service_ip: Ipv4Addr::from(guard.raw.vip.to_ne_bytes()),
-            service_port: guard.raw.vip_port.try_into()?,
         }
         .insert(request.headers_mut());
         return exchange(client.sender, request, guard).await;

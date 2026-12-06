@@ -1,10 +1,10 @@
 //! Request metadata for the explicitly negotiated node-H2 wire mode.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use http::{HeaderMap, HeaderValue};
-use std::{fmt, net::Ipv4Addr, num::NonZeroU16, str::FromStr};
+use std::{fmt, num::NonZeroU16, str::FromStr};
 
-pub const ALPN: &[u8] = b"dmesh-node-h2/2";
-pub const VERSION: u16 = 2;
+pub const ALPN: &[u8] = b"dmesh-node-h2/3";
+pub const VERSION: u16 = 3;
 pub const SOURCE: &str = "dmesh-src";
 pub const DESTINATION: &str = "dmesh-dst";
 
@@ -72,22 +72,15 @@ pub struct Metadata {
     pub source: PodUid,
     pub destination: PodUid,
     pub port: NonZeroU16,
-    /// Signed Service identity and ClusterIP, independent of the selected Pod.
-    pub service: PodUid,
-    pub service_ip: Ipv4Addr,
-    pub service_port: NonZeroU16,
 }
 impl Metadata {
     /// The caller supplies a live registered source and a validated, selected
     /// endpoint. Application copies are all removed, including duplicates.
     pub fn insert(self, headers: &mut HeaderMap) {
         let source = URL_SAFE_NO_PAD.encode(self.source.0);
-        let mut destination = [0; 40];
+        let mut destination = [0; 18];
         destination[..16].copy_from_slice(&self.destination.0);
-        destination[16..18].copy_from_slice(&self.port.get().to_be_bytes());
-        destination[18..34].copy_from_slice(&self.service.0);
-        destination[34..38].copy_from_slice(&self.service_ip.octets());
-        destination[38..].copy_from_slice(&self.service_port.get().to_be_bytes());
+        destination[16..].copy_from_slice(&self.port.get().to_be_bytes());
         headers.remove(SOURCE);
         headers.remove(DESTINATION);
         headers.insert(SOURCE, HeaderValue::from_str(&source).expect("base64url"));
@@ -102,22 +95,13 @@ impl Metadata {
     pub fn take(headers: &mut HeaderMap) -> Result<Self, Error> {
         let result = (|| {
             let source = decode::<16>(one(headers, SOURCE)?, 22)?;
-            let destination = decode::<40>(one(headers, DESTINATION)?, 54)?;
+            let destination = decode::<18>(one(headers, DESTINATION)?, 24)?;
             let port = NonZeroU16::new(u16::from_be_bytes([destination[16], destination[17]]))
                 .ok_or(Error::Port)?;
             Ok(Self {
                 source: PodUid(source),
                 destination: PodUid(destination[..16].try_into().expect("16 bytes")),
                 port,
-                service: PodUid(destination[18..34].try_into().expect("16 bytes")),
-                service_ip: Ipv4Addr::from(
-                    <[u8; 4]>::try_from(&destination[34..38]).expect("4 bytes"),
-                ),
-                service_port: NonZeroU16::new(u16::from_be_bytes([
-                    destination[38],
-                    destination[39],
-                ]))
-                .ok_or(Error::Port)?,
             })
         })();
         headers.remove(SOURCE);

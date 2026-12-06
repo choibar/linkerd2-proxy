@@ -33,11 +33,14 @@ struct Info {
     peer: [c_char; 254],
     node: [c_char; 254],
     cluster: [c_char; 128],
+    remote_worker: u16,
 }
 extern "C" {
     fn peer_node_transport_ready() -> i32;
     fn peer_node_pool_io(worker: *mut c_void) -> *mut c_void;
     fn peer_node_pool_lane_next(worker: *mut c_void, cursor: *mut u32, info: *mut Info) -> i32;
+    fn peer_node_pool_lane_valid(worker: *mut c_void, slot: u32, instance: u64) -> i32;
+    fn peer_node_pool_prefer_sub(worker: *mut c_void, slot: u32, instance: u64) -> i32;
     fn peer_node_pool_lane_attach(worker: *mut c_void, slot: u32, instance: u64) -> i32;
     fn peer_node_pool_lane_ready(worker: *mut c_void, slot: u32, instance: u64) -> i32;
     fn peer_node_pool_lane_detach(worker: *mut c_void, slot: u32, instance: u64) -> i32;
@@ -181,23 +184,38 @@ impl AsyncWrite for NativeIo {
 
 #[derive(Clone)]
 pub struct Client {
+    pub remote_worker: u16,
     pub contract: Contract,
     pub instance: u64,
     pub sender: h2::client::SendRequest<Bytes>,
     pub(crate) native: NativeRef,
 }
 type Key = (usize, Arc<str>);
-fn clients() -> &'static Mutex<HashMap<Key, Client>> {
-    static C: OnceLock<Mutex<HashMap<Key, Client>>> = OnceLock::new();
+type Lanes = [Option<Client>; 2];
+fn clients() -> &'static Mutex<HashMap<Key, Lanes>> {
+    static C: OnceLock<Mutex<HashMap<Key, Lanes>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
+
+fn ordered(lanes: &Lanes) -> impl Iterator<Item = &Client> {
+    // Draw once per RPC for each pair of prewarmed lanes. Only the owner
+    // may dereference the C worker and advance its random state.
+    let secondary = lanes[0].is_some()
+        && lanes[1].as_ref().is_some_and(|c| {
+            let n = &c.native;
+            n.on_owner()
+                && unsafe { peer_node_pool_prefer_sub(n.worker as *mut _, n.slot, n.instance) != 0 }
+        });
+    let first = usize::from(secondary);
+    lanes[first].iter().chain(lanes[1 - first].iter())
+}
+
 /// Never dials or allocates a lane. Returns only an already prewarmed client.
 pub fn client(worker: usize, peer: &str) -> Option<Client> {
-    clients()
-        .lock()
-        .unwrap()
-        .get(&(worker, peer.into()))
-        .cloned()
+    let clients = clients().lock().unwrap();
+    let lanes = clients.get(&(worker, peer.into()))?;
+    let selected = ordered(lanes).find(|client| client.native.active());
+    selected.cloned()
 }
 pub(crate) fn worker_clients(worker: usize) -> Vec<Client> {
     clients()
@@ -205,7 +223,7 @@ pub(crate) fn worker_clients(worker: usize) -> Vec<Client> {
         .unwrap()
         .iter()
         .filter(|((w, _), _)| *w == worker)
-        .map(|(_, c)| c.clone())
+        .flat_map(|(_, lanes)| ordered(lanes).cloned())
         .collect()
 }
 pub struct Incoming {
@@ -223,6 +241,19 @@ pub(crate) struct NativeRef {
     pub thread: std::thread::ThreadId,
     pub alive: Arc<AtomicBool>,
 }
+impl NativeRef {
+    fn on_owner(&self) -> bool {
+        self.thread == std::thread::current().id() && self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.on_owner()
+            && unsafe {
+                peer_node_pool_lane_valid(self.worker as *mut _, self.slot, self.instance) != 0
+            }
+    }
+}
+
 fn receivers() -> &'static Mutex<HashMap<usize, mpsc::UnboundedSender<Incoming>>> {
     static R: OnceLock<Mutex<HashMap<usize, mpsc::UnboundedSender<Incoming>>>> = OnceLock::new();
     R.get_or_init(Default::default)
@@ -237,7 +268,7 @@ pub fn accept(worker: usize) -> mpsc::UnboundedReceiver<Incoming> {
 pub(crate) struct NativeNodeDriver {
     worker: usize,
     id: usize,
-    tasks: HashMap<u64, (AbortHandle, Arc<Wake>)>,
+    tasks: HashMap<(u32, u64), (AbortHandle, Arc<Wake>)>,
     wake: Arc<Notify>,
     fixture: Option<AbortHandle>,
     fixture_started: bool,
@@ -303,10 +334,14 @@ impl NativeNodeDriver {
             };
             let id = self.id;
             let instance = info.instance;
+            let slot = info.slot;
             let task = tokio::spawn(async move {
                 if std::env::var("DMESH_H2_RESET_DIAG").as_deref() == Ok("1") {
-                    eprintln!("[node H2] DIAG_MAP worker={id} instance={instance} client={} thread={:?}",
-                        info.client, std::thread::current().id());
+                    eprintln!(
+                        "[node H2] DIAG_MAP worker={id} instance={instance} client={} thread={:?}",
+                        info.client,
+                        std::thread::current().id()
+                    );
                 }
                 let result = prewarm(id, info, io).await;
                 if let Err(error) = result {
@@ -315,7 +350,8 @@ impl NativeNodeDriver {
                     eprintln!("[node H2] STOP worker={id} instance={instance} result=ok");
                 }
             });
-            self.tasks.insert(instance, (task.abort_handle(), wake));
+            self.tasks
+                .insert((slot, instance), (task.abort_handle(), wake));
         }
         Ok(())
     }
@@ -362,15 +398,18 @@ async fn prewarm(
     // mirrored description rechecks the same Rust wire/owner invariants.
     let mut remote = contract.clone();
     std::mem::swap(&mut remote.local_node, &mut remote.peer_node);
+    remote.owner = info.remote_worker;
     remote.role = if contract.role == Role::Client {
         Role::Server
     } else {
         Role::Client
     };
-    let negotiated = contract.negotiate(
+    let secondary = info.worker != info.remote_worker;
+    let negotiated = contract.negotiate_lane(
         &remote,
         dmesh_node_pool::wire::ALPN,
         dmesh_node_pool::wire::VERSION,
+        secondary,
     )?;
     let mut pool = Pool::new(info.worker, 1.try_into()?)?;
     pool.require_peers([contract.peer_node.clone()])?;
@@ -394,20 +433,27 @@ async fn prewarm(
         if unsafe { peer_node_pool_lane_ready(worker as *mut _, slot, instance) } != 0 {
             return Err(failed().into());
         }
-        clients().lock().unwrap().insert(
-            key.clone(),
-            Client {
-                contract,
-                instance: h2_instance,
-                sender,
-                native,
-            },
-        );
-        tracing::info!(worker=id,peer=%key.1,instance,"native node-H2 READY");
+        let index = usize::from(secondary);
+        clients().lock().unwrap().entry(key.clone()).or_default()[index] = Some(Client {
+            remote_worker: info.remote_worker,
+            contract,
+            instance: h2_instance,
+            sender,
+            native,
+        });
+        tracing::info!(worker=id,remote_worker=info.remote_worker,peer=%key.1,instance,slot,"native node-H2 READY");
         let result = connection.await;
         let mut clients = clients().lock().unwrap();
-        if clients.get(&key).is_some_and(|c| c.instance == h2_instance) {
-            clients.remove(&key);
+        if let Some(lanes) = clients.get_mut(&key) {
+            if lanes[index]
+                .as_ref()
+                .is_some_and(|c| c.instance == h2_instance)
+            {
+                lanes[index] = None;
+            }
+            if lanes.iter().all(Option::is_none) {
+                clients.remove(&key);
+            }
         }
         result?;
     } else {
@@ -417,7 +463,7 @@ async fn prewarm(
         if unsafe { peer_node_pool_lane_ready(worker as *mut _, slot, instance) } != 0 {
             return Err(failed().into());
         }
-        tracing::info!(worker=id,peer=%key.1,instance,"native node-H2 READY");
+        tracing::info!(worker=id,remote_worker=info.remote_worker,peer=%key.1,instance,slot,"native node-H2 READY");
         while let Some(request) = connection.accept().await {
             // accept reports connection-driver failures, not per-RPC resets.
             // Do not swallow an error and repoll a terminal H2 connection.

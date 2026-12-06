@@ -60,8 +60,26 @@ impl Contract {
     /// Pinned control must authenticate both node identities before calling.
     /// No min(worker) remapping, reverse lane creation, or wire downgrade.
     pub fn negotiate(&self, peer: &Self, alpn: &[u8], version: u16) -> Result<Negotiated, Error> {
+        self.negotiate_lane(peer, alpn, version, false)
+    }
+
+    /// Native control supplies both authenticated owners and the lane kind.
+    /// A secondary lane connects source i to destination (i + 1) % workers.
+    pub fn negotiate_lane(
+        &self,
+        peer: &Self,
+        alpn: &[u8],
+        version: u16,
+        secondary: bool,
+    ) -> Result<Negotiated, Error> {
         self.validate()?;
         peer.validate()?;
+        let (src, dst) = if self.role == Role::Client {
+            (self, peer)
+        } else {
+            (peer, self)
+        };
+        let expected = (src.owner + u16::from(secondary)) % src.workers.get();
         if alpn != wire::ALPN
             || version != wire::VERSION
             || self.cluster != peer.cluster
@@ -69,7 +87,8 @@ impl Contract {
             || self.peer_node != peer.local_node
             || self.revision != peer.revision
             || self.workers != peer.workers
-            || self.owner != peer.owner
+            || (secondary && self.workers.get() < 2)
+            || dst.owner != expected
             || self.role == peer.role
         {
             return Err(Error::Contract);
