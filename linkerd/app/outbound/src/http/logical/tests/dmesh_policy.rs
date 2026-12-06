@@ -2,7 +2,7 @@ use super::*;
 use linkerd_app_core::proxy::core::Update;
 
 fn passthrough_policy() -> http::conn_wrap::EndpointPolicy {
-    http::conn_wrap::EndpointPolicy(Arc::new(|_, _, inner| inner))
+    http::conn_wrap::EndpointPolicy(Arc::new(|_, _, _, _, request| Err(request)))
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -59,9 +59,9 @@ async fn retry_keeps_dma_policy_and_verified_origin() {
     let attempts = checks.clone();
     req.extensions_mut()
         .insert(http::conn_wrap::EndpointPolicy(Arc::new(
-            move |_, _, inner| {
+            move |_, _, _, _, request| {
                 attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                inner
+                Err(request)
             },
         )));
     req.extensions_mut().insert(origin);
@@ -160,22 +160,17 @@ async fn outbound_filters_then_lb_then_selected_endpoint_policy() {
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let lookups = seen.clone();
-    let hook = http::conn_wrap::EndpointPolicy(Arc::new(move |addr, _, inner| {
+    let hook = http::conn_wrap::EndpointPolicy(Arc::new(move |addr, _, _, _, request| {
         lookups.lock().push(addr);
         assert_ne!(addr.port(), 80, "policy uses endpoint, not Service port");
-        http::conn_wrap::BoxHttp::new(svc::mk(move |request| {
-            let inner = inner.clone();
-            async move {
-                if addr == denied {
-                    Ok(http::Response::builder()
-                        .status(StatusCode::FORBIDDEN)
-                        .body(Default::default())
-                        .unwrap())
-                } else {
-                    inner.oneshot(request).await
-                }
-            }
-        }))
+        if addr == denied {
+            Ok(Box::pin(futures::future::ready(Ok(http::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Default::default())
+                .unwrap()))))
+        } else {
+            Err(request)
+        }
     }));
     let request = || {
         let mut req = http_get();

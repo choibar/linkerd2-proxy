@@ -1,5 +1,5 @@
 //! Apply DMA inbound policy to the endpoint actually selected by routing/LB.
-//! Policy state lives on each request, never in the shared endpoint/H2 pool.
+//! Each request carries a hook for its connection's endpoint policy state.
 use linkerd_app_core::{
     proxy::{http, tap},
     svc::{self, NewService, Param, Service, ServiceExt},
@@ -11,7 +11,13 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
+    time::{Duration, Instant},
 };
+
+/// How long an endpoint found local is taken as local before asking again: the
+/// peer topology may arrive after the endpoint does. A remote one stays remote
+/// (as `peer::is_remote` latches it).
+const LOCAL_RECHECK: Duration = Duration::from_secs(1);
 
 pub struct NewPolicy<T>(pub svc::ArcNewHttp<T>);
 
@@ -27,6 +33,9 @@ where
             target,
             inner,
             node_mode: dmesh_doca::node_pool_http::enabled(),
+            remote: false,
+            local_until: None,
+            workload: None,
         })
     }
 }
@@ -36,6 +45,27 @@ struct Policy<T> {
     target: T,
     inner: SharedHttp,
     node_mode: bool,
+    /// The endpoint's facts, found by its first request rather than every one:
+    /// whether a remote peer serves it (and until when a local finding holds),
+    /// and its Pod workload from discovery.
+    remote: bool,
+    local_until: Option<Instant>,
+    workload: Option<Option<Arc<str>>>,
+}
+
+impl<T> Policy<T> {
+    fn remote(&mut self, address: std::net::SocketAddr) -> bool {
+        if self.remote {
+            return true;
+        }
+        let now = Instant::now();
+        if self.local_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.remote = dmesh_doca::peer::is_remote(address);
+        self.local_until = Some(now + LOCAL_RECHECK);
+        self.remote
+    }
 }
 
 impl<T> Service<http::Request<http::BoxBody>> for Policy<T>
@@ -61,36 +91,50 @@ where
         let policy = request
             .extensions_mut()
             .remove::<http::conn_wrap::EndpointPolicy>();
-        // The destination DPU enforces inbound policy for remote peer flows.
-        // The source has already selected the exact Pod endpoint before here.
+        // Managed node-H2 requests are authorized by the verified destination
+        // adapter, which also handles same-node delivery.
         let node_managed = self.node_mode
             && (request
                 .extensions()
                 .get::<dmesh_doca::origin::OriginalDestination>()
                 .is_some_and(|original| original.managed())
                 || dmesh_doca::node_pool_http::managed(address));
-        if node_managed || dmesh_doca::peer::is_remote(address) {
-            return Box::pin(self.inner.clone().oneshot(request));
-        }
-        let Some(policy) = policy else {
-            return Box::pin(self.inner.clone().oneshot(request));
-        };
         // Do not hold a transport readiness reservation while policy discovery
         // waits. The authorized request re-acquires readiness before sending.
         self.inner.release();
-        let workload = self.target.dst_labels(&request).and_then(|labels| {
-            let ns = labels.get("namespace")?;
-            let pod = labels.get("pod")?;
-            Some(Arc::from(format!(r#"{{"ns":"{ns}","pod":"{pod}"}}"#)))
-        });
-        Box::pin(
-            (policy.0)(
-                address,
-                workload,
-                http::conn_wrap::BoxHttp::new(self.inner.clone()),
-            )
-            .oneshot(request),
-        )
+        // The destination DPU enforces inbound policy for remote peer flows.
+        // The source has already selected the exact Pod endpoint before here.
+        let request = match policy {
+            Some(policy) if !node_managed && !self.remote(address) => {
+                let target = &self.target;
+                let workload = self
+                    .workload
+                    .get_or_insert_with(|| {
+                        target.dst_labels(&request).and_then(|labels| {
+                            let ns = labels.get("namespace")?;
+                            let pod = labels.get("pod")?;
+                            Some(Arc::from(format!(r#"{{"ns":"{ns}","pod":"{pod}"}}"#)))
+                        })
+                    })
+                    .clone();
+                let inner = &self.inner;
+                let transport = || http::conn_wrap::BoxHttp::new(inner.clone());
+                match (policy.0)(address, workload, inner.id(), &transport, request) {
+                    Ok(response) => return response,
+                    Err(request) => request,
+                }
+            }
+            _ => request,
+        };
+        // No inbound role here: this endpoint's transport, called in place when
+        // it is ready now.
+        match http::conn_wrap::call_now(&mut self.inner, request) {
+            Ok(response) => response,
+            Err(request) => {
+                self.inner.release();
+                Box::pin(self.inner.clone().oneshot(request))
+            }
+        }
     }
 }
 
@@ -117,6 +161,11 @@ impl SharedHttp {
         self.ready = None;
         self.locking = None;
     }
+
+    /// The same for every handle of this transport service while it lives.
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as *const () as usize
+    }
 }
 
 impl Clone for SharedHttp {
@@ -135,15 +184,35 @@ impl Service<http::Request<http::BoxBody>> for SharedHttp {
     type Future = <svc::BoxHttp as Service<http::Request<http::BoxBody>>>::Future;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        // An in-place probe has no waker and its handle may never be polled
+        // again: it never waits in the lock's queue (where it could be granted
+        // the lock and keep it) and lets the lock go if the transport is not
+        // ready.
+        let probe = http::conn_wrap::probing();
         if self.ready.is_none() {
-            let inner = self.inner.clone();
-            let locking = self
-                .locking
-                .get_or_insert_with(|| Box::pin(inner.lock_owned()));
-            self.ready = Some(ready!(locking.as_mut().poll(cx)));
-            self.locking = None;
+            // Uncontended (the common case): no future to box.
+            if self.locking.is_none() {
+                if let Ok(guard) = self.inner.clone().try_lock_owned() {
+                    self.ready = Some(guard);
+                }
+            }
+            if self.ready.is_none() && probe {
+                return Poll::Pending;
+            }
+            if self.ready.is_none() {
+                let inner = self.inner.clone();
+                let locking = self
+                    .locking
+                    .get_or_insert_with(|| Box::pin(inner.lock_owned()));
+                self.ready = Some(ready!(locking.as_mut().poll(cx)));
+                self.locking = None;
+            }
         }
-        self.ready.as_mut().expect("readiness lock").poll_ready(cx)
+        let ready = self.ready.as_mut().expect("readiness lock").poll_ready(cx);
+        if probe && ready.is_pending() {
+            self.ready = None;
+        }
+        ready
     }
 
     fn call(&mut self, request: http::Request<http::BoxBody>) -> Self::Future {
@@ -198,6 +267,9 @@ mod tests {
         let service = Policy {
             target: Endpoint(endpoint),
             node_mode: true,
+            remote: false,
+            local_until: None,
+            workload: None,
             inner: SharedHttp::new(svc::BoxHttp::new(svc::mk(
                 move |req: http::Request<http::BoxBody>| async move {
                     assert!(req
@@ -220,9 +292,39 @@ mod tests {
         let mut req = http::Request::new(http::BoxBody::default());
         req.extensions_mut().insert(original);
         req.extensions_mut()
-            .insert(http::conn_wrap::EndpointPolicy(Arc::new(|_, _, _| {
+            .insert(http::conn_wrap::EndpointPolicy(Arc::new(|_, _, _, _, _| {
                 panic!("shared node requests must not query inbound policy at the source")
             })));
         service.oneshot(req).await.unwrap();
+    }
+
+    /// An in-place probe never waits in the lock's queue and never keeps the
+    /// lock when the transport is not ready: nobody would poll that handle
+    /// again to let it go.
+    #[tokio::test]
+    async fn an_in_place_probe_never_keeps_the_lock() {
+        let (mock, mut backend) =
+            tower_test::mock::pair::<http::Request<http::BoxBody>, http::Response<http::BoxBody>>();
+        backend.allow(0);
+        let shared = SharedHttp::new(svc::BoxService::new(mock));
+        let mut probed = shared.clone();
+        let request = || http::Request::new(http::BoxBody::default());
+        // Not ready: the request comes back and the lock is free.
+        assert!(http::conn_wrap::call_now(&mut probed, request()).is_err());
+        assert!(shared.inner.try_lock().is_ok());
+        // Held by another handle: the probe does not queue for it.
+        let held = shared.inner.clone().try_lock_owned().unwrap();
+        assert!(http::conn_wrap::call_now(&mut probed, request()).is_err());
+        assert!(probed.locking.is_none() && probed.ready.is_none());
+        drop(held);
+        // Ready: called in place, and the lock is free again.
+        backend.allow(1);
+        let response = http::conn_wrap::call_now(&mut probed, request())
+            .ok()
+            .expect("ready transport is called in place");
+        assert!(shared.inner.try_lock().is_ok());
+        let (_, send) = backend.next_request().await.unwrap();
+        send.send_response(http::Response::new(Default::default()));
+        response.await.unwrap();
     }
 }
