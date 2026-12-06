@@ -101,6 +101,8 @@ extern "C" {
     fn dmesh_dispatch_worker_flow_stats(objs: *mut c_void, slot: c_int, counters: *const u64);
     fn dmesh_dispatch_worker_take_migrations(objs: *mut c_void, slots: *mut i32, max: c_int)
         -> c_int;
+    fn dmesh_dispatch_worker_load_period_ms(objs: *mut c_void) -> u64;
+    fn dmesh_dispatch_worker_load(objs: *mut c_void, instr_ps: u64);
 }
 
 /// Global init state (mirrors `enum dmesh_doca_init_state` in comch_server.h)
@@ -255,6 +257,11 @@ pub struct Driver {
     // Flow statistics last handed to the dispatcher (`export_flow_stats`).
     flowstats_at: Instant,
     flowstats: Vec<(usize, [u64; 5])>,
+    // The last load report to the dispatcher (`report_load`): when it was,
+    // and each slot's flow instruction counter then (None: no flow seen).
+    load_at: Instant,
+    load_prev: [Option<u64>; MAX_CONNS],
+    load_snapshot: Vec<(usize, [u64; 5])>,
 }
 
 // SAFETY: the raw DOCA handle is only dereferenced through &mut self, and a
@@ -302,6 +309,9 @@ impl Driver {
             dpu_cnt: 0,
             flowstats_at: Instant::now(),
             flowstats: Vec::new(),
+            load_at: Instant::now(),
+            load_prev: [None; MAX_CONNS],
+            load_snapshot: Vec::new(),
         };
         (driver, reg_tx)
     }
@@ -658,6 +668,7 @@ impl Driver {
             return;
         }
         self.flowstats_at = Instant::now();
+        self.report_load();
         let worker = unsafe { dmesh_doca_worker_id(self.doca.raw()) } as usize;
         crate::flowstats::snapshot(worker, &mut self.flowstats);
         for (slot, counters) in &self.flowstats {
@@ -665,6 +676,44 @@ impl Driver {
                 dmesh_dispatch_worker_flow_stats(self.doca.raw(), *slot as c_int, counters.as_ptr())
             };
         }
+    }
+
+    /// With the dispatcher's load-triggered scaling on (`DMESH_AUTOSCALE`),
+    /// tell it each load period how many instructions per second this
+    /// worker's client flows retired: the sum of their counters' growth (see
+    /// `flowstats`; 0 while the proxy counts no instructions). The thread's
+    /// own count would not do: busy-polling, it is highest when idle. The
+    /// dispatcher side decides whether the load is an overload. Called from
+    /// the worker's own thread.
+    fn report_load(&mut self) {
+        let period = unsafe { dmesh_dispatch_worker_load_period_ms(self.doca.raw()) };
+        if period == 0 {
+            return;
+        }
+        let elapsed = self.load_at.elapsed();
+        if (elapsed.as_millis() as u64) < period {
+            return;
+        }
+        self.load_at = Instant::now();
+        let worker = unsafe { dmesh_doca_worker_id(self.doca.raw()) } as usize;
+        crate::flowstats::snapshot(worker, &mut self.load_snapshot);
+        let mut now = [None; MAX_CONNS];
+        let mut grown = 0u64;
+        for (slot, counters) in &self.load_snapshot {
+            let Some(seen) = now.get_mut(*slot) else {
+                continue;
+            };
+            let instr = counters[4];
+            *seen = Some(instr);
+            // A flow first seen, or a new one on a reused slot (its counter
+            // restarted), only sets its baseline.
+            if let Some(prev) = self.load_prev[*slot] {
+                grown += instr.saturating_sub(prev);
+            }
+        }
+        self.load_prev = now;
+        let rate = (u128::from(grown) * 1_000_000_000 / elapsed.as_nanos().max(1)) as u64;
+        unsafe { dmesh_dispatch_worker_load(self.doca.raw(), rate) };
     }
 
     fn emit_migrations(&mut self) {
