@@ -148,6 +148,9 @@ impl AuthorityCache {
     }
 }
 struct Guard {
+    // Pins Pod registration and this RPC's original worker/lane. A host-flow
+    // migration does not revoke Pod authority or move an existing stream.
+    // The response body/upload own this pin until completion or cancellation.
     raw: RawRpc,
     native: Option<NativeRef>,
     thread: std::thread::ThreadId,

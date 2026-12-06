@@ -39,12 +39,19 @@ pub(super) struct Counts {
     /// Total number of locally reset streams due to protocol error across the
     /// lifetime of the connection.
     num_local_error_reset_streams: usize,
+    diag_id: usize,
+    diag_remote_resets: usize,
 }
 
 impl Counts {
     /// Create a new `Counts` using the provided configuration values.
     pub fn new(peer: peer::Dyn, config: &Config) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Counts {
+            diag_id: if crate::diagnostics::enabled() {
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            } else { 0 },
+            diag_remote_resets: 0,
             peer,
             max_send_streams: config.initial_max_send_streams,
             num_send_streams: 0,
@@ -94,6 +101,30 @@ impl Counts {
 
     pub(crate) fn max_local_error_resets(&self) -> Option<usize> {
         self.max_local_error_reset_streams
+    }
+
+    pub(crate) fn diag_local_reset(&self, site: &str, id: crate::frame::StreamId, reason: crate::frame::Reason) {
+        if self.diag_id == 0 { return; }
+        let next = self.num_local_error_reset_streams + 1;
+        if crate::diagnostics::sampled(next) || !self.can_inc_num_local_error_resets() {
+            crate::diagnostics::record(format_args!(
+                "conn={} server={} event=local_error_reset site={} stream={:?} reason={:?} previous={} limit={:?} exceeded={}",
+                self.diag_id, self.peer.is_server(), site, id, reason,
+                self.num_local_error_reset_streams, self.max_local_error_reset_streams,
+                !self.can_inc_num_local_error_resets()));
+        }
+    }
+
+    pub(crate) fn diag_remote_reset(&mut self, id: crate::frame::StreamId, reason: crate::frame::Reason, pending: bool) {
+        if self.diag_id == 0 { return; }
+        self.diag_remote_resets += 1;
+        let exceeded = pending && !self.can_inc_num_remote_reset_streams();
+        if crate::diagnostics::sampled(self.diag_remote_resets) || exceeded {
+            crate::diagnostics::record(format_args!(
+                "conn={} server={} event=remote_reset stream={:?} reason={:?} total={} pending_accept={} pending_previous={} limit={} exceeded={}",
+                self.diag_id, self.peer.is_server(), id, reason, self.diag_remote_resets,
+                pending, self.num_remote_reset_streams, self.max_remote_reset_streams, exceeded));
+        }
     }
 
     /// Returns true if the receive stream concurrency can be incremented

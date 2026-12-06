@@ -520,6 +520,10 @@ where
     }
 
     fn handle_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
+        if reason == Reason::ENHANCE_YOUR_CALM {
+            crate::diagnostics::record(format_args!(
+                "event=goaway reason={:?} initiator={:?} debug={:?}", reason, initiator, debug_data));
+        }
         let e = Error::GoAway(debug_data.clone(), reason, initiator);
         tracing::debug!(error = ?e, "Connection::poll; connection error");
 

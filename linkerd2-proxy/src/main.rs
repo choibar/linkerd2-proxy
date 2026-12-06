@@ -122,6 +122,12 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(1);
+        if std::env::var("DPUMESH_PEER_POOL").as_deref() == Ok("node-h2")
+            && std::env::var_os("DMESH_SHARDED").is_none()
+        {
+            eprintln!("node-h2 requires DMESH_SHARDED to isolate the control CPU from ARM workers");
+            std::process::exit(EX_USAGE);
+        }
         if std::env::var_os("DMESH_SHARDED").is_some() && num_workers > worker_cores.len() {
             eprintln!("DMESH_NUM_WORKERS exceeds CPUs allowed by process affinity");
             std::process::exit(EX_USAGE);

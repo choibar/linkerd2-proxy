@@ -244,6 +244,20 @@ where
     ServeHttp<N::Service>: Service<linkerd_io::DuplexStream, Response = (), Error = Error>,
     <ServeHttp<N::Service> as Service<linkerd_io::DuplexStream>>::Future: Send + 'static,
 {
+    spawn_h2_server_with_drain(h2, new_svc, None)
+}
+
+fn spawn_h2_server_with_drain<N>(
+    h2: h2::ServerParams,
+    new_svc: N,
+    migrate: Option<tokio::sync::watch::Receiver<bool>>,
+) -> linkerd_io::DuplexStream
+where
+    N: NewService<()> + Clone,
+    N::Service: NewService<ClientHandle> + Send + 'static,
+    ServeHttp<N::Service>: Service<linkerd_io::DuplexStream, Response = (), Error = Error>,
+    <ServeHttp<N::Service> as Service<linkerd_io::DuplexStream>>::Future: Send + 'static,
+{
     let params = Params {
         drain: drain(),
         version: Variant::H2,
@@ -252,7 +266,12 @@ where
     let (sio, cio) = io::duplex(20 * 1024 * 1024); // 20 MB
     let svc = NewServeHttp::new(CloneParam::from(params), new_svc).new_service(());
     let fut = svc.oneshot(sio).instrument(info_span!("server"));
-    tokio::spawn(fut);
+    tokio::spawn(async move {
+        match migrate {
+            Some(signal) => crate::conn_drain::scope(signal, fut).await,
+            None => fut.await,
+        }
+    });
     cio
 }
 
@@ -479,9 +498,12 @@ async fn many_concurrent_streams(inline: bool) {
     let futs = (0..N)
         .map(|_| client.send_request(http::Request::new(BoxBody::default())))
         .collect::<Vec<_>>();
-    let rsps = time::timeout(time::Duration::from_secs(10), futures::future::join_all(futs))
-        .await
-        .expect("timed out");
+    let rsps = time::timeout(
+        time::Duration::from_secs(10),
+        futures::future::join_all(futs),
+    )
+    .await
+    .expect("timed out");
     for (i, rsp) in rsps.into_iter().enumerate() {
         let rsp = rsp.unwrap_or_else(|e| panic!("stream {i} failed: {e}"));
         assert_eq!(rsp.status(), http::StatusCode::OK, "stream {i} not OK");
@@ -601,4 +623,173 @@ async fn rst_mid_request_drops_stream_spawned() {
 #[tokio::test(flavor = "current_thread")]
 async fn rst_mid_request_drops_stream_inline() {
     rst_mid_request_drops_stream(true).await
+}
+
+// An in-memory inter-node byte carrier. Each worker keeps one shared H2;
+// the host-facing flow can drain without owning or closing that connection.
+#[derive(Clone)]
+struct ForwardOnLane(::h2::client::SendRequest<Bytes>);
+impl NewService<()> for ForwardOnLane {
+    type Service = Self;
+    fn new_service(&self, _: ()) -> Self {
+        self.clone()
+    }
+}
+impl NewService<ClientHandle> for ForwardOnLane {
+    type Service = Self;
+    fn new_service(&self, _: ClientHandle) -> Self {
+        self.clone()
+    }
+}
+impl Service<http::Request<BoxBody>> for ForwardOnLane {
+    type Response = http::Response<BoxBody>;
+    type Error = Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Error>> + Send>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, request: http::Request<BoxBody>) -> Self::Future {
+        let sender = self.0.clone();
+        Box::pin(async move {
+            let mut sender = sender.ready().await?;
+            let (parts, _) = request.into_parts();
+            let (response, _tx) =
+                sender.send_request(http::Request::from_parts(parts, ()), true)?;
+            let (parts, mut body) = response.await?.into_parts();
+            let mut bytes = Vec::new();
+            while let Some(data) = body.data().await {
+                let data = data?;
+                body.flow_control().release_capacity(data.len())?;
+                bytes.extend_from_slice(&data);
+            }
+            Ok(http::Response::from_parts(
+                parts,
+                BoxBody::new(http_body_util::Full::new(Bytes::from(bytes))),
+            ))
+        })
+    }
+}
+
+async fn migration_keeps_shared_lanes(inline: bool) {
+    set_inline_streams(inline);
+    time::timeout(time::Duration::from_secs(10), async {
+        let mut senders = Vec::new();
+        let mut incoming = Vec::new();
+        let mut drivers = Vec::new();
+        for _ in 0..2 {
+            let (a, b) = tokio::io::duplex(4096);
+            let (sender, connection) = ::h2::client::handshake(a).await.unwrap();
+            drivers.push(tokio::spawn(async move { connection.await.unwrap() }));
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            drivers.push(tokio::spawn(async move {
+                let mut connection = ::h2::server::handshake(b).await.unwrap();
+                while let Some(request) = connection.accept().await {
+                    tx.send(request.unwrap()).unwrap();
+                }
+            }));
+            senders.push(sender);
+            incoming.push(rx);
+        }
+        let (migrate, signal) = tokio::sync::watch::channel(false);
+        let old_io = spawn_h2_server_with_drain(
+            h2::ServerParams::default(),
+            ForwardOnLane(senders[0].clone()),
+            Some(signal),
+        );
+        let new_io = spawn_h2_server(
+            h2::ServerParams::default(),
+            ForwardOnLane(senders[1].clone()),
+        );
+        let (mut old_host, old_driver) = ::h2::client::handshake(old_io).await.unwrap();
+        let (mut new_host, new_driver) = ::h2::client::handshake(new_io).await.unwrap();
+        let old_driver = tokio::spawn(old_driver);
+        let new_driver = tokio::spawn(new_driver);
+        let request = || {
+            http::Request::builder()
+                .uri("http://app/rpc")
+                .body(())
+                .unwrap()
+        };
+
+        // The old RPC is still waiting for response DATA on worker 0.
+        old_host = old_host.ready().await.unwrap();
+        let (old_response, old_tx) = old_host.send_request(request(), true).unwrap();
+        let (old_request, mut old_reply) = incoming[0].recv().await.unwrap();
+        let old_id = old_request.body().stream_id();
+        let mut old_body = old_reply
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        old_body
+            .send_data(Bytes::from_static(b"old-"), false)
+            .unwrap();
+        migrate.send(true).unwrap(); // production per-host-connection GOAWAY
+
+        // Reconnected flow on worker 1 uses that worker's existing H2.
+        new_host = new_host.ready().await.unwrap();
+        let (new_response, new_tx) = new_host.send_request(request(), true).unwrap();
+        let (_request, mut reply) = incoming[1].recv().await.unwrap();
+        reply.send_response(http::Response::new(()), true).unwrap();
+        assert_eq!(new_response.await.unwrap().status(), http::StatusCode::OK);
+
+        // Another flow on the old lane still opens a stream after migration.
+        let mut other = senders[0].clone().ready().await.unwrap();
+        let (cancelled, mut cancel_tx) = other.send_request(request(), true).unwrap();
+        let (other_request, mut cancel_reply) = incoming[0].recv().await.unwrap();
+        assert!(other_request.body().stream_id().as_u32() > old_id.as_u32());
+        cancel_tx.send_reset(::h2::Reason::CANCEL);
+        assert!(cancelled.await.unwrap_err().is_reset());
+        assert_eq!(
+            std::future::poll_fn(|cx| cancel_reply.poll_reset(cx))
+                .await
+                .unwrap(),
+            ::h2::Reason::CANCEL
+        );
+        drop(cancel_reply);
+        drop(other_request);
+
+        // Neither the flow drain nor a different stream's reset cancels the
+        // old RPC. Its body finishes on the ORIGINAL lane/stream.
+        old_body
+            .send_data(Bytes::from_static(b"complete"), true)
+            .unwrap();
+        let mut body = old_response.await.unwrap().into_body();
+        let mut received = Vec::new();
+        while let Some(data) = body.data().await {
+            let data = data.unwrap();
+            body.flow_control().release_capacity(data.len()).unwrap();
+            received.extend_from_slice(&data);
+        }
+        assert_eq!(received, b"old-complete");
+        drop(old_tx);
+        drop(old_host);
+        assert!(old_driver.await.unwrap().is_ok());
+
+        // Both pre-existing shared connections remain usable, without any
+        // additional handshake or resource replacement.
+        for i in 0..2 {
+            let mut sender = senders[i].clone().ready().await.unwrap();
+            let (response, tx) = sender.send_request(request(), true).unwrap();
+            let (_, mut reply) = incoming[i].recv().await.unwrap();
+            reply.send_response(http::Response::new(()), true).unwrap();
+            assert!(response.await.is_ok());
+            drop(tx);
+        }
+        assert!(drivers.iter().all(|driver| !driver.is_finished()));
+        drop(new_tx);
+        new_driver.abort();
+        for driver in drivers {
+            driver.abort();
+        }
+    })
+    .await
+    .expect("migration must drain only the host flow, not the shared lanes");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn migration_drains_rpc_without_closing_shared_h2_spawned() {
+    migration_keeps_shared_lanes(false).await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn migration_drains_rpc_without_closing_shared_h2_inline() {
+    migration_keeps_shared_lanes(true).await;
 }

@@ -309,6 +309,9 @@ fn decode_frame(
             } else {
                 let cnt = partial.continuation_frames_count + 1;
                 if cnt > max_continuation_frames {
+                    crate::diagnostics::record(format_args!(
+                        "event=too_many_continuations stream={:?} count={} limit={}",
+                        head.stream_id(), cnt, max_continuation_frames));
                     tracing::debug!("too_many_continuations, max = {}", max_continuation_frames);
                     return Err(Error::library_go_away_data(
                         Reason::ENHANCE_YOUR_CALM,

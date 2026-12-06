@@ -882,6 +882,7 @@ impl Recv {
         stream: &mut Stream,
         counts: &mut Counts,
     ) -> Result<(), Error> {
+        counts.diag_remote_reset(stream.id, frame.reason(), stream.is_pending_accept);
         // Reseting a stream that the user hasn't accepted is possible,
         // but should be done with care. These streams will continue
         // to take up memory in the accept queue, but will no longer be

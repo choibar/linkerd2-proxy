@@ -188,6 +188,10 @@ int32_t dmesh_doca_data_get_fd(struct objects *objs, int *out_fd)
 	if (objs->consumer_pe == NULL)
 		return DOCA_ERROR_BAD_STATE;
 
+	if (objs->mux != NULL) {
+		*out_fd = dmesh_dpa_mux_fd(objs);
+		return DOCA_SUCCESS;
+	}
 	result = doca_pe_get_notification_handle(objs->consumer_pe, &handle);
 	if (result != DOCA_SUCCESS)
 		return result;
@@ -201,7 +205,8 @@ int32_t dmesh_doca_data_arm(struct objects *objs)
 	if (objs == NULL || objs->consumer_pe == NULL)
 		return DOCA_ERROR_BAD_STATE;
 
-	return doca_pe_request_notification(objs->consumer_pe);
+	return objs->mux != NULL ? dmesh_dpa_mux_arm(objs) :
+	       doca_pe_request_notification(objs->consumer_pe);
 }
 
 /* Clear the notification and progress the consumer PE up to `budget` events.
@@ -215,11 +220,15 @@ int32_t dmesh_doca_data_clear_and_drain(struct objects *objs, int fd, int budget
 	if (objs == NULL || objs->consumer_pe == NULL || out_drained == NULL)
 		return DOCA_ERROR_BAD_STATE;
 
-	result = doca_pe_clear_notification(objs->consumer_pe, (doca_notification_handle_t)fd);
+	/* The mux fd is an epoll fan-in, not an SDK notification handle.
+	 * PROGRESS_ALL arm clears each active PE before re-arming it. */
+	result = objs->mux != NULL ? dmesh_dpa_mux_arm(objs) :
+	         doca_pe_clear_notification(objs->consumer_pe, (doca_notification_handle_t)fd);
 	if (result != DOCA_SUCCESS)
 		return result;
 
-	while (drained < budget && doca_pe_progress(objs->consumer_pe) != 0)
+	while (drained < budget && (objs->mux != NULL ? dmesh_dpa_mux_progress(objs) :
+	                           doca_pe_progress(objs->consumer_pe)) != 0)
 		drained++;
 
 	*out_drained = drained;
@@ -237,7 +246,8 @@ int32_t dmesh_doca_data_drain_only(struct objects *objs, int budget, int *out_dr
 	if (objs == NULL || objs->consumer_pe == NULL || out_drained == NULL)
 		return DOCA_ERROR_BAD_STATE;
 
-	while (drained < budget && doca_pe_progress(objs->consumer_pe) != 0)
+	while (drained < budget && (objs->mux != NULL ? dmesh_dpa_mux_progress(objs) :
+	                           doca_pe_progress(objs->consumer_pe)) != 0)
 		drained++;
 
 	*out_drained = drained;
@@ -681,6 +691,14 @@ static int peer_group_start(struct local_control_session *local_control, struct 
     return error;
 }
 static void peer_group_progress(void *node) { peer_node_control_progress(node); }
+static void peer_group_load_publish(void *node,const struct dmesh_worker_load *w,size_t count,uint64_t period)
+{ peer_node_load_publish(node,w,count,period); }
+static int peer_group_load_select(void *node,const struct dmesh_flow_spec *f,
+                                  const struct dmesh_worker_load *w,size_t count,size_t cursor)
+{ return peer_node_load_select(node,f,w,count,cursor); }
+static void peer_group_filter_workers(void *node,const struct dmesh_flow_spec *f,
+                                      struct dmesh_worker_load *w,size_t count)
+{ peer_node_filter_workers(node,f,w,count); }
 static int peer_group_free(void **node)
 {
     struct peer_node *n = *node;
@@ -690,6 +708,8 @@ static int peer_group_free(void **node)
 }
 static const struct dmesh_dispatch_peer_ops peer_group_ops = {
     .start = peer_group_start, .progress = peer_group_progress, .free = peer_group_free,
+    .load_publish = peer_group_load_publish, .load_select = peer_group_load_select,
+    .filter_workers = peer_group_filter_workers,
 };
 
 /* DMESH_FUNCTIONS: the dedicated host functions this DPU serves, one control

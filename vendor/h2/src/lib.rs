@@ -107,6 +107,7 @@ macro_rules! ready {
 
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
 mod codec;
+mod diagnostics;
 mod error;
 
 #[cfg(not(feature = "unstable-hpack"))]

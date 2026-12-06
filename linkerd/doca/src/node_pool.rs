@@ -103,6 +103,8 @@ impl Drop for NativeIo {
         self.wake.alive.store(false, Ordering::Release);
         // A foreign-thread drop retains the C reader fence rather than touching
         // a worker's QP. Normal runtime cancellation drops I/O on its owner.
+        // This is the shared H2 driver, never an individual migrating flow.
+        // Detach quarantines just this lane; it must not revoke the peer.
         if self.thread == std::thread::current().id() {
             unsafe {
                 peer_node_pool_lane_detach(self.worker as *mut _, self.slot, self.instance);
@@ -302,9 +304,15 @@ impl NativeNodeDriver {
             let id = self.id;
             let instance = info.instance;
             let task = tokio::spawn(async move {
+                if std::env::var("DMESH_H2_RESET_DIAG").as_deref() == Ok("1") {
+                    eprintln!("[node H2] DIAG_MAP worker={id} instance={instance} client={} thread={:?}",
+                        info.client, std::thread::current().id());
+                }
                 let result = prewarm(id, info, io).await;
                 if let Err(error) = result {
-                    tracing::warn!(worker=id,%error,"native node-H2 stopped");
+                    eprintln!("[node H2] STOP worker={id} instance={instance} error={error:?}");
+                } else {
+                    eprintln!("[node H2] STOP worker={id} instance={instance} result=ok");
                 }
             });
             self.tasks.insert(instance, (task.abort_handle(), wake));
@@ -411,6 +419,8 @@ async fn prewarm(
         }
         tracing::info!(worker=id,peer=%key.1,instance,"native node-H2 READY");
         while let Some(request) = connection.accept().await {
+            // accept reports connection-driver failures, not per-RPC resets.
+            // Do not swallow an error and repoll a terminal H2 connection.
             let (request, mut respond) = request?;
             let receiver = receivers().lock().unwrap().get(&id).cloned();
             if let Some(receiver) = receiver {

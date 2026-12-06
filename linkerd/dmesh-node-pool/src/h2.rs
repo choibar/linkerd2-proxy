@@ -10,6 +10,10 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+// Temporary peer-only allowance for CANCEL bursts multiplexed from many flows.
+// This bounds resets awaiting accept, not the lifetime number of cancellations.
+const PEER_PENDING_ACCEPT_RESET_LIMIT: usize = 300;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub setup_timeout: Duration,
@@ -84,6 +88,7 @@ impl H2Permit {
         let result = tokio::time::timeout(settings.setup_timeout, async {
             let (sender, mut connection) = h2::client::Builder::new()
                 .enable_push(false)
+                .max_pending_accept_reset_streams(PEER_PENDING_ACCEPT_RESET_LIMIT)
                 .header_table_size(settings.header_table_bytes)
                 .max_header_list_size(settings.header_list_bytes)
                 .initial_window_size(settings.stream_window_bytes)
@@ -113,6 +118,7 @@ impl H2Permit {
         }
         let connection = tokio::time::timeout(settings.setup_timeout, async {
             let mut connection = h2::server::Builder::new()
+                .max_pending_accept_reset_streams(PEER_PENDING_ACCEPT_RESET_LIMIT)
                 .header_table_size(settings.header_table_bytes)
                 .max_header_list_size(settings.header_list_bytes)
                 .initial_window_size(settings.stream_window_bytes)

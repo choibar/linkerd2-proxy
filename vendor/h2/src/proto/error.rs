@@ -37,7 +37,20 @@ impl Error {
         Self::GoAway(Bytes::new(), reason, Initiator::User)
     }
 
+    #[track_caller]
     pub(crate) fn library_reset(stream_id: StreamId, reason: Reason) -> Self {
+        if crate::diagnostics::enabled() {
+            let caller = std::panic::Location::caller();
+            thread_local! { static FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+            FIRST.with(|n| {
+                if n.get() < 16 {
+                    n.set(n.get() + 1);
+                    crate::diagnostics::record(format_args!(
+                        "event=library_reset_origin sample={} stream={:?} reason={:?} caller={}",
+                        n.get(), stream_id, reason, caller));
+                }
+            });
+        }
         Self::Reset(stream_id, reason, Initiator::Library)
     }
 

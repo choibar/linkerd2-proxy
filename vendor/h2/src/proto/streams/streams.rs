@@ -1663,6 +1663,7 @@ impl Actions {
     ) -> Result<(), crate::proto::error::GoAway> {
         counts.transition(stream, |counts, stream| {
             if initiator.is_library() {
+                counts.diag_local_reset("send_reset", stream.id, reason);
                 if counts.can_inc_num_local_error_resets() {
                     counts.inc_num_local_error_resets();
                 } else {
@@ -1702,6 +1703,8 @@ impl Actions {
     ) -> Result<(), Error> {
         if let Err(Error::Reset(stream_id, reason, initiator)) = res {
             debug_assert_eq!(stream_id, stream.id);
+
+            counts.diag_local_reset("reset_on_recv_stream_err", stream_id, reason);
 
             if counts.can_inc_num_local_error_resets() {
                 counts.inc_num_local_error_resets();

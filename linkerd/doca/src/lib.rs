@@ -305,15 +305,32 @@ unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
 }
 
 /// CPUs currently allowed for this thread, in ascending order. Respect taskset
-/// and offline CPUs when assigning one sharded runtime per core.
+/// and offline CPUs when assigning one sharded runtime per core. Node-H2
+/// reserves DMESH_CONTROL_CPU (default 0) for the dispatcher/control session.
 pub fn allowed_worker_cores() -> std::io::Result<Vec<usize>> {
+    let control = if std::env::var("DPUMESH_PEER_POOL").as_deref() == Ok("node-h2") {
+        let cpu = std::env::var("DMESH_CONTROL_CPU")
+            .unwrap_or_else(|_| "0".into())
+            .parse::<usize>()
+            .ok()
+            .filter(|&cpu| cpu < libc::CPU_SETSIZE as usize)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid DMESH_CONTROL_CPU",
+                )
+            })?;
+        Some(cpu)
+    } else {
+        None
+    };
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok((0..libc::CPU_SETSIZE as usize)
-            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set) && Some(cpu) != control)
             .collect())
     }
 }
