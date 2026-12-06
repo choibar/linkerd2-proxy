@@ -696,9 +696,9 @@ static void peer_group_load_publish(void *node,const struct dmesh_worker_load *w
 static int peer_group_load_select(void *node,const struct dmesh_flow_spec *f,
                                   const struct dmesh_worker_load *w,size_t count,size_t cursor)
 { return peer_node_load_select(node,f,w,count,cursor); }
-static void peer_group_filter_workers(void *node,const struct dmesh_flow_spec *f,
+static bool peer_group_filter_workers(void *node,const struct dmesh_flow_spec *f,
                                       struct dmesh_worker_load *w,size_t count)
-{ peer_node_filter_workers(node,f,w,count); }
+{ return peer_node_filter_workers(node,f,w,count); }
 static int peer_group_free(void **node)
 {
     struct peer_node *n = *node;
