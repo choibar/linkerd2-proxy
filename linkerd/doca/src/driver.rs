@@ -218,6 +218,24 @@ impl AsRawFd for PeFd {
     }
 }
 
+/// Measurement switch DMESH_WAKE_EACH=1 (not a mode of DPUMesh): the worker
+/// takes one consumer-PE completion per wake. An eventfd it raises itself after
+/// taking one wakes it again through the reactor, so a completion still pending
+/// is taken after the next wake. This type owns the eventfd.
+struct KickFd(RawFd);
+
+impl AsRawFd for KickFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl Drop for KickFd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
 /// Aggregate datapath counters (monotonic, see `dmesh_doca_stats_get`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -805,6 +823,21 @@ impl Driver {
         } else {
             tracing::info!("dmesh driver: event-driven mode (DMESH_BUSY_POLL=0)");
         }
+        let wake_each = std::env::var("DMESH_WAKE_EACH").map(|v| v == "1").unwrap_or(false);
+        let budget = if wake_each { 1 } else { DATA_DRAIN_BUDGET };
+        let kick = if wake_each {
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(Error::new(-1, "wake-each eventfd"));
+            }
+            tracing::info!("dmesh driver: one completion per wake (DMESH_WAKE_EACH=1)");
+            Some(
+                AsyncFd::with_interest(KickFd(fd), Interest::READABLE)
+                    .map_err(|e| Error::new(-1, format!("register wake-each fd: {e}")))?,
+            )
+        } else {
+            None
+        };
 
         loop {
             // Both PEs use PROGRESS_ALL. On Linux request_notification clears
@@ -819,7 +852,7 @@ impl Driver {
             check(unsafe { dmesh_doca_ctrl_drain(self.doca.raw()) })?;
             let mut drained: c_int = 0;
             check(unsafe {
-                dmesh_doca_data_drain_only(self.doca.raw(), DATA_DRAIN_BUDGET, &mut drained)
+                dmesh_doca_data_drain_only(self.doca.raw(), budget, &mut drained)
             })?;
 
             self.advance()?;
@@ -861,9 +894,14 @@ impl Driver {
 
             // Budget exhausted: more data-path work is pending, don't sleep
             // (but yield so other tasks on this runtime can make progress).
-            if drained >= DATA_DRAIN_BUDGET {
-                tokio::task::yield_now().await;
-                continue;
+            if drained >= budget {
+                if let Some(k) = kick.as_ref() {
+                    let one: u64 = 1;
+                    unsafe { libc::write(k.get_ref().0, &one as *const u64 as *const c_void, 8) };
+                } else {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
             }
 
             // Busy-poll: never block on the notification fds. Yield so the
@@ -898,6 +936,14 @@ impl Driver {
                     guard.clear_ready();
                     // Work is processed by the bounded drain at the top of the
                     // next iteration.
+                }
+                guard = async {
+                    match &kick { Some(k) => k.readable().await, None => std::future::pending().await }
+                } => {
+                    let mut guard = guard.map_err(|e| Error::new(-1, format!("wake-each fd wait: {e}")))?;
+                    let mut v: u64 = 0;
+                    unsafe { libc::read(guard.get_inner().0, &mut v as *mut u64 as *mut c_void, 8) };
+                    guard.clear_ready();
                 }
                 Some(addr) = request_rx.recv() => { self.request_backend(addr); }
                 Some(registration) = self.reg_rx.recv() => {
