@@ -843,8 +843,30 @@ impl Driver {
         } else {
             None
         };
+        // Measurement counters (DMESH_LOOP_STATS=1, not a mode of DPUMesh): once a second one line on stderr with the
+        // loop's passes, those that took no completion, the completions taken, the passes that went on at once (drain
+        // budget used up) and those that waited in the select, and which branch of the select returned. The counts are
+        // kept always (a few increments per pass); only the line depends on the variable.
+        let loop_stats = std::env::var("DMESH_LOOP_STATS").map(|v| v == "1").unwrap_or(false);
+        let mut ls = [0u64; 14];
+        let mut ls_at = Instant::now();
 
         loop {
+            if loop_stats && ls_at.elapsed().as_millis() >= 1000 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                eprintln!(
+                    "[dmesh-loop] worker={} t={:.3} ms={} passes={} empty={} completions={} yields={} waits={} w_peer={} \
+                     w_peerwake={} w_ctrl={} w_data={} w_kick={} w_req={} w_reg={} w_ready={} w_timer={}",
+                    worker, now, ls_at.elapsed().as_millis(), ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], ls[6], ls[7],
+                    ls[8], ls[9], ls[10], ls[11], ls[12], ls[13]
+                );
+                ls = [0; 14];
+                ls_at = Instant::now();
+            }
+            ls[0] += 1;
             // Both PEs use PROGRESS_ALL. On Linux request_notification clears
             // the old notification itself; explicit clear_notification is
             // unnecessary and was unsafe after a consumer context stopped.
@@ -859,6 +881,10 @@ impl Driver {
             check(unsafe {
                 dmesh_doca_data_drain_only(self.doca.raw(), budget, &mut drained)
             })?;
+            ls[2] += drained as u64;
+            if drained == 0 {
+                ls[1] += 1;
+            }
 
             self.advance()?;
             self.emit_conn_events();
@@ -904,6 +930,7 @@ impl Driver {
                     let one: u64 = 1;
                     unsafe { libc::write(k.get_ref().0, &one as *const u64 as *const c_void, 8) };
                 } else {
+                    ls[3] += 1;
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -924,19 +951,22 @@ impl Driver {
                 peer.progress().map_err(|e| Error::new(-1, e.to_string()))?;
             }
 
+            ls[4] += 1;
             tokio::select! {
                 result = async {
                     match &peer_fds { Some(fds) => fds.wait().await, None => std::future::pending().await }
-                } => { result.map_err(|e| Error::new(-1, e.to_string()))?; }
+                } => { ls[5] += 1; result.map_err(|e| Error::new(-1, e.to_string()))?; }
                 _ = async {
                     match &peer_wake { Some(wake) => wake.notified().await, None => std::future::pending().await }
-                } => {}
+                } => { ls[6] += 1; }
                 guard = ctrl.readable() => {
+                    ls[7] += 1;
                     let mut guard = guard.map_err(|e| Error::new(-1, format!("ctrl fd wait: {e}")))?;
                     guard.clear_ready();
                     // The next arm clears the SDK notification, then drains.
                 }
                 guard = data.readable() => {
+                    ls[8] += 1;
                     let mut guard = guard.map_err(|e| Error::new(-1, format!("data fd wait: {e}")))?;
                     guard.clear_ready();
                     // Work is processed by the bounded drain at the top of the
@@ -945,13 +975,15 @@ impl Driver {
                 guard = async {
                     match &kick { Some(k) => k.readable().await, None => std::future::pending().await }
                 } => {
+                    ls[9] += 1;
                     let mut guard = guard.map_err(|e| Error::new(-1, format!("wake-each fd wait: {e}")))?;
                     let mut v: u64 = 0;
                     unsafe { libc::read(guard.get_inner().0, &mut v as *mut u64 as *mut c_void, 8) };
                     guard.clear_ready();
                 }
-                Some(addr) = request_rx.recv() => { self.request_backend(addr); }
+                Some(addr) = request_rx.recv() => { ls[10] += 1; self.request_backend(addr); }
                 Some(registration) = self.reg_rx.recv() => {
+                    ls[11] += 1;
                     self.install_registration(registration);
                 }
                 // Outbound (response) bytes: the stack writing into any
@@ -970,12 +1002,12 @@ impl Driver {
                         }
                     }
                     std::task::Poll::Pending
-                }) => {}
+                }) => { ls[12] += 1; }
                 // Bound progress of private reverse-DMA PEs and setup work
                 // that has no shared notification fd. RX credits, TX/FIN and
                 // registrations have their own wakes; this is a safety net,
                 // not the normal data-arrival or post-close polling path.
-                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => { ls[13] += 1; }
             }
             // Local TX/credit work can stay ready while a ring is full. The
             // custom poll_fn does not consume Tokio's cooperative budget:
