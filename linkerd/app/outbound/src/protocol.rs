@@ -54,6 +54,12 @@ impl<N> Outbound<N> {
         NSvc::Future: Send,
     {
         let opaq = self.clone().into_stack();
+        #[cfg(feature = "doca")]
+        let opaq = opaq.push_on_service(svc::layer::mk(http::conn_wrap::AuthorizeOpaque::new));
+        #[cfg(feature = "doca")]
+        let tls = svc::stack(tls)
+            .push_on_service(svc::layer::mk(http::conn_wrap::AuthorizeOpaque::new))
+            .arc_new_clone_tcp();
 
         let http = self.with_stack(http).map_stack(|config, rt, stk| {
             let h2 = config.proxy.server.http2.clone();
