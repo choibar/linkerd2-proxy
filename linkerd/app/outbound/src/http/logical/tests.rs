@@ -17,6 +17,8 @@ mod failure_accrual;
 mod headers;
 mod retries;
 mod timeouts;
+#[cfg(feature = "doca")]
+mod dmesh_policy;
 
 type Request = http::Request<http::BoxBody>;
 type Response = http::Response<http::BoxBody>;
