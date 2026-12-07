@@ -218,10 +218,11 @@ impl AsRawFd for PeFd {
     }
 }
 
-/// Measurement switch DMESH_WAKE_EACH=1 (not a mode of DPUMesh): the worker
-/// takes one consumer-PE completion per wake. An eventfd it raises itself after
+/// Measurement switch DMESH_WAKE_EACH (not a mode of DPUMesh). `1`: the worker
+/// takes one consumer-PE completion per wake; an eventfd it raises itself after
 /// taking one wakes it again through the reactor, so a completion still pending
-/// is taken after the next wake. This type owns the eventfd.
+/// is taken after the next wake. `pass`: one completion per pass of the loop,
+/// and the next pass follows at once, without sleeping. This type owns the eventfd.
 struct KickFd(RawFd);
 
 impl AsRawFd for KickFd {
@@ -823,8 +824,12 @@ impl Driver {
         } else {
             tracing::info!("dmesh driver: event-driven mode (DMESH_BUSY_POLL=0)");
         }
-        let wake_each = std::env::var("DMESH_WAKE_EACH").map(|v| v == "1").unwrap_or(false);
-        let budget = if wake_each { 1 } else { DATA_DRAIN_BUDGET };
+        let wake_mode = std::env::var("DMESH_WAKE_EACH").unwrap_or_default();
+        let wake_each = wake_mode == "1";
+        let budget = if wake_each || wake_mode == "pass" { 1 } else { DATA_DRAIN_BUDGET };
+        if wake_mode == "pass" {
+            tracing::info!("dmesh driver: one completion per loop pass, no sleep between (DMESH_WAKE_EACH=pass)");
+        }
         let kick = if wake_each {
             let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
             if fd < 0 {
