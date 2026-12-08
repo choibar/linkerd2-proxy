@@ -693,9 +693,6 @@ static int peer_group_start(struct local_control_session *local_control, struct 
 static void peer_group_progress(void *node) { peer_node_control_progress(node); }
 static void peer_group_load_publish(void *node,const struct dmesh_worker_load *w,size_t count,uint64_t period)
 { peer_node_load_publish(node,w,count,period); }
-static int peer_group_load_select(void *node,const struct dmesh_flow_spec *f,
-                                  const struct dmesh_worker_load *w,size_t count,size_t cursor)
-{ return peer_node_load_select(node,f,w,count,cursor); }
 static bool peer_group_filter_workers(void *node,const struct dmesh_flow_spec *f,
                                       struct dmesh_worker_load *w,size_t count)
 { return peer_node_filter_workers(node,f,w,count); }
@@ -708,7 +705,7 @@ static int peer_group_free(void **node)
 }
 static const struct dmesh_dispatch_peer_ops peer_group_ops = {
     .start = peer_group_start, .progress = peer_group_progress, .free = peer_group_free,
-    .load_publish = peer_group_load_publish, .load_select = peer_group_load_select,
+    .load_publish = peer_group_load_publish,
     .filter_workers = peer_group_filter_workers,
 };
 
