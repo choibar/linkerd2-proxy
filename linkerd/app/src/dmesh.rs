@@ -72,10 +72,33 @@ impl DmeshTarget {
             client_id: Some(tls::ClientId(id)),
         })
     }
+    /// A connection that reached the proxy over TCP (`dmesh_tcp`): its
+    /// original destination, its peer, and the workload identity it presents.
+    pub(crate) fn tcp(
+        orig_dst: OrigDstAddr,
+        client: Remote<ClientAddr>,
+        client_id: Option<tls::ClientId>,
+    ) -> Self {
+        Self {
+            orig_dst,
+            client,
+            client_id,
+        }
+    }
+
     /// Source workload identity, if the flow carried one.
     pub fn client_id(&self) -> Option<tls::ClientId> {
         self.client_id.clone()
     }
+}
+
+/// The mesh identity of a workload string as a DMA flow carries it; an empty
+/// or malformed workload yields no identity (unauthenticated).
+pub(crate) fn workload_identity(workload: &str) -> Option<tls::ClientId> {
+    if workload.is_empty() {
+        return None;
+    }
+    identity::Id::from_str(workload).ok().map(tls::ClientId)
 }
 
 impl Param<OrigDstAddr> for DmeshTarget {
@@ -591,6 +614,42 @@ pub async fn serve<N>(
             }
         }
     }
+}
+
+/// A TCP-entrance client connection's task (`dmesh_tcp`), built as `serve`
+/// builds a DMA client flow's: the selected endpoint's inbound policy around
+/// each request, the connection-level gate for opaque traffic, and the
+/// original destination in scope while the outbound stack is made and runs.
+/// A TCP connection carries no verified source Pod, as a DMA flow without one.
+pub(crate) fn tcp_connection<N>(
+    target: DmeshTarget,
+    io: tokio::net::TcpStream,
+    outbound: &N,
+    get_policy: &DmeshGetPolicy,
+    http_wrap: &DmeshHttpWrap,
+) -> impl Future<Output = ()> + Send + 'static
+where
+    N: NewService<DmeshTarget, Service = svc::BoxTcp<tokio::net::TcpStream>>,
+{
+    let OrigDstAddr(dst) = target.orig_dst;
+    let (wrap, opaque) =
+        endpoint_policy::wrappers(target.clone(), get_policy.clone(), http_wrap.clone());
+    let svc = dmesh_doca::origin::sync_destination(dst, || {
+        dmesh_doca::origin::sync_scope(None, || outbound.new_service(target))
+    });
+    let conn = async move {
+        match svc.oneshot(io).await {
+            Ok(()) => debug!("dmesh tcp connection closed"),
+            Err(error) => debug!(%error, "dmesh tcp connection failed"),
+        }
+    };
+    dmesh_doca::origin::scope_destination(
+        dst,
+        dmesh_doca::origin::scope(
+            None,
+            http::conn_wrap::scope_opaque_authorization(opaque, http::conn_wrap::scope(wrap, conn)),
+        ),
+    )
 }
 
 async fn serve_flow<N>(

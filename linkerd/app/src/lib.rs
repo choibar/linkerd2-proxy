@@ -6,6 +6,8 @@
 
 #[cfg(feature = "doca")]
 pub mod dmesh;
+#[cfg(feature = "doca")]
+pub mod dmesh_tcp;
 pub mod dst;
 pub mod env;
 pub mod identity;
@@ -93,6 +95,12 @@ pub struct App {
     dmesh_outbound: std::sync::Arc<
         dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync,
     >,
+    #[cfg(feature = "doca")]
+    dmesh_tcp_outbound: std::sync::Arc<
+        dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, tokio::net::TcpStream> + Send + Sync,
+    >,
+    #[cfg(feature = "doca")]
+    dmesh_tcp_server: ServerConfig,
     #[cfg(feature = "doca")]
     dmesh_policies: dmesh::DmeshGetPolicy,
     #[cfg(feature = "doca")]
@@ -354,6 +362,30 @@ impl Config {
                 out.mk(profiles.clone(), policies.clone(), resolve.clone())
             })
         };
+        // The same stack over the TCP entrance's connections (`dmesh_tcp`), one
+        // per worker like the DMA one, and the outbound listener's socket
+        // settings for the entrance's listener.
+        #[cfg(feature = "doca")]
+        let dmesh_tcp_outbound: std::sync::Arc<
+            dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, tokio::net::TcpStream> + Send + Sync,
+        > = {
+            let out = outbound.clone();
+            let profiles = dst.profiles.clone();
+            let policies = outbound_policies.clone();
+            let resolve = dst.resolve.clone();
+            let reports = worker_reports.clone();
+            let retain_idle = admin.metrics_retain_idle;
+            std::sync::Arc::new(move || {
+                let out = if worker_metrics {
+                    out.clone().with_worker_metrics(retain_idle, &reports)
+                } else {
+                    out.clone()
+                };
+                out.mk(profiles.clone(), policies.clone(), resolve.clone())
+            })
+        };
+        #[cfg(feature = "doca")]
+        let dmesh_tcp_server = outbound.config().proxy.server.clone();
         let outbound = outbound.mk(dst.profiles.clone(), outbound_policies, dst.resolve.clone());
 
         // Inbound authorization lookup for the fused dmesh authz gate: a closure
@@ -522,6 +554,10 @@ impl Config {
             #[cfg(feature = "doca")]
             dmesh_outbound,
             #[cfg(feature = "doca")]
+            dmesh_tcp_outbound,
+            #[cfg(feature = "doca")]
+            dmesh_tcp_server,
+            #[cfg(feature = "doca")]
             dmesh_policies,
             #[cfg(feature = "doca")]
             dmesh_http_wrap,
@@ -586,6 +622,49 @@ impl App {
             dmesh::serve(events, registrar, outbound, get_policy, http_wrap, shutdown).await;
         })
         .instrument(info_span!("dmesh").or_current())
+    }
+
+    /// Binds the TCP entrance (`dmesh_tcp`) on `addr` with the outbound
+    /// listener's socket settings, each connection with its original
+    /// destination, and spawns its acceptor, which places every connection on
+    /// one of `workers`.
+    #[cfg(feature = "doca")]
+    pub fn spawn_dmesh_tcp(
+        &self,
+        addr: std::net::SocketAddr,
+        workers: Vec<mpsc::UnboundedSender<dmesh_tcp::Conn>>,
+    ) -> Result<Local<ServerAddr>, Error> {
+        let config = ServerConfig {
+            addr: DualListenAddr(addr, None),
+            ..self.dmesh_tcp_server.clone()
+        };
+        let (bound, incoming) = BindTcp::with_orig_dst().bind(&config)?;
+        let shutdown = self.dmesh_drain.clone().signaled();
+        tokio::spawn(
+            dmesh_tcp::accept(incoming, workers, shutdown)
+                .instrument(info_span!("dmesh_tcp").or_current()),
+        );
+        Ok(bound)
+    }
+
+    /// One worker's TCP entrance connections (`dmesh_tcp::serve`) as a bare
+    /// future, for the worker's pinned current_thread runtime.
+    #[cfg(feature = "doca")]
+    pub fn dmesh_tcp_serve_future(
+        &self,
+        worker: usize,
+        conns: mpsc::UnboundedReceiver<dmesh_tcp::Conn>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let outbound = self.dmesh_tcp_outbound.clone();
+        let get_policy = self.dmesh_policies.clone();
+        let http_wrap = self.dmesh_http_wrap.clone();
+        let shutdown = self.dmesh_drain.clone().signaled();
+        dmesh_doca::backend::on_worker(worker, async move {
+            // Factory runs after entering the worker runtime; caches are local.
+            let outbound = outbound();
+            dmesh_tcp::serve(conns, outbound, get_policy, http_wrap, shutdown).await;
+        })
+        .instrument(info_span!("dmesh_tcp").or_current())
     }
 
     pub fn inbound_addr(&self) -> Local<ServerAddr> {

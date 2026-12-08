@@ -84,10 +84,34 @@ fn main() {
 
     // Stage 1 (synchronous, pre-runtime): open the DOCA device and start the
     // dmesh comch server. The async driver is spawned inside the runtime below.
+    // With the TCP entrance (DMESH_TCP_LISTEN) the proxy serves connections
+    // that reach it over the host-DPU network instead: it opens no DOCA device
+    // and runs DMESH_NUM_WORKERS pinned workers, as DMESH_SHARDED=1 does.
     #[cfg(feature = "doca")]
     let worker_cores = dmesh_doca::allowed_worker_cores().expect("read worker CPU affinity");
     #[cfg(feature = "doca")]
-    let dmesh_doca = {
+    let num_workers: usize = std::env::var("DMESH_NUM_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    #[cfg(feature = "doca")]
+    let dmesh_tcp_listen = match linkerd_app::dmesh_tcp::listen_addr_from_env() {
+        Ok(addr) => addr,
+        Err(error) => {
+            eprintln!("Invalid configuration: {error}");
+            std::process::exit(EX_USAGE);
+        }
+    };
+    #[cfg(feature = "doca")]
+    if dmesh_tcp_listen.is_some() && num_workers > worker_cores.len() {
+        eprintln!("DMESH_NUM_WORKERS exceeds CPUs allowed by process affinity");
+        std::process::exit(EX_USAGE);
+    }
+    #[cfg(feature = "doca")]
+    let dmesh_doca = if dmesh_tcp_listen.is_some() {
+        Vec::new()
+    } else {
         if let Err(error) = dmesh_doca::backend::init_routes() {
             eprintln!("Invalid DMA routes: {error}");
             std::process::exit(EX_USAGE);
@@ -117,11 +141,6 @@ fn main() {
             .unwrap_or_else(|_| "DPUMesh0".to_string());
         // Comch aliases are control endpoints, not worker placement hints.
         // A single dispatcher assigns each native flow to a data worker.
-        let num_workers: usize = std::env::var("DMESH_NUM_WORKERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(1);
         if std::env::var("DPUMESH_PEER_POOL").as_deref() == Ok("node-h2")
             && std::env::var_os("DMESH_SHARDED").is_none()
         {
@@ -234,7 +253,7 @@ fn main() {
         let flow_instr = std::env::var("DMESH_FLOW_INSTR").map_or(true, |v| v != "0");
         #[cfg(feature = "doca")]
         if flow_instr
-            && dmesh_sharded
+            && (dmesh_sharded || dmesh_tcp_listen.is_some())
             && std::fs::read_to_string("/proc/sys/kernel/perf_user_access")
                 .map_or(true, |v| v.trim() != "1")
         {
@@ -302,6 +321,34 @@ fn main() {
                 .expect("spawn dmesh shard thread");
         }
 
+        // TCP entrance: the acceptor on this runtime, one pinned worker per
+        // DMESH_NUM_WORKERS serving the connections it places there.
+        #[cfg(feature = "doca")]
+        if let Some(addr) = dmesh_tcp_listen {
+            let (senders, receivers): (Vec<_>, Vec<_>) =
+                (0..num_workers).map(|_| mpsc::unbounded_channel()).unzip();
+            match app.spawn_dmesh_tcp(addr, senders) {
+                Ok(bound) => info!("dmesh TCP entrance on {bound}, {num_workers} workers"),
+                Err(error) => {
+                    eprintln!("Failed to bind DMESH_TCP_LISTEN: {error}");
+                    std::process::exit(1);
+                }
+            }
+            for (i, conns) in receivers.into_iter().enumerate() {
+                let worker_trace =
+                    worker_trace::WorkerTrace::new(worker_scope, &worker_trace_parent)
+                        .unwrap_or_else(|error| {
+                            eprintln!("Worker {i} tracing initialization failed: {error}");
+                            std::process::exit(EX_USAGE);
+                        });
+                let serve = {
+                    let _trace_guard = worker_trace.enter();
+                    app.dmesh_tcp_serve_future(i, conns)
+                };
+                spawn_worker(i, worker_cores[i], flow_instr, worker_trace, serve);
+            }
+        }
+
         info!("Admin interface on {}", app.admin_addr());
         info!("Inbound interface on {}", app.inbound_addr());
         info!("Outbound interface on {}", app.outbound_addr());
@@ -352,4 +399,55 @@ fn main() {
             ),
         }
     });
+}
+
+/// Starts TCP entrance worker `i` as a DMA shard thread starts: an OS thread
+/// pinned to `core` running a current_thread runtime that hosts `serve` and
+/// every connection it spawns (no work-stealing, no cross-core task
+/// migration). With `flow_instr` (or the task statistics) the worker's
+/// connections count their retired instructions, the placement's signal.
+#[cfg(feature = "doca")]
+fn spawn_worker<F>(
+    i: usize,
+    core: usize,
+    flow_instr: bool,
+    worker_trace: worker_trace::WorkerTrace,
+    serve: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(format!("dmesh-shard-{i}"))
+        .spawn(move || {
+            // Keep the dispatcher through runtime/task destruction.
+            let _trace_guard = worker_trace.enter();
+            if !dmesh_doca::pin_current_thread_to_core(core) {
+                warn!(worker = i, core, "dmesh shard: failed to pin core");
+            }
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all();
+            let taskstat = taskstat::enabled();
+            if taskstat {
+                taskstat::install(&mut builder);
+            }
+            // Per-flow retired instructions, the dispatcher's least-instr
+            // placement signal: on unless DMESH_FLOW_INSTR=0 (always with
+            // the task statistics).
+            if taskstat || flow_instr {
+                linkerd_app::dmesh::count_flow_instructions(dmesh_doca::pmu::thread_instructions);
+            }
+            let rt = builder.build().expect("dmesh shard runtime");
+            rt.block_on(async move {
+                dmesh_doca::backend::register_shard_worker(i);
+                if taskstat {
+                    tokio::spawn(taskstat::report(i));
+                }
+                info!(
+                    worker = i,
+                    core, "dmesh shard running (pinned current_thread runtime)"
+                );
+                serve.await;
+            });
+        })
+        .expect("spawn dmesh shard thread");
 }
