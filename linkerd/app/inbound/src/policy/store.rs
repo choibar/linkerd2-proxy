@@ -18,6 +18,7 @@ pub struct Store<S> {
     opaque_ports: Arc<RangeInclusiveSet<u16>>,
     opaque_default_rx: Rx,
     discover: Option<api::Watch<S>>,
+    fresh: Option<super::freshness::Flags>,
 }
 
 type Rx = watch::Receiver<ServerPolicy>;
@@ -56,6 +57,7 @@ impl<S> Store<S> {
         Self {
             cache,
             discover: None,
+            fresh: None,
             default_rx: Self::spawn_default(default),
             opaque_ports: Arc::new(opaque_ports),
             opaque_default_rx,
@@ -72,6 +74,7 @@ impl<S> Store<S> {
         discover: api::Watch<S>,
         ports: HashSet<u16>,
         opaque_ports: RangeInclusiveSet<u16>,
+        fresh: Option<super::freshness::Flags>,
     ) -> Self
     where
         S: tonic::client::GrpcService<tonic::body::Body, Error = Error>,
@@ -103,6 +106,7 @@ impl<S> Store<S> {
         Self {
             cache,
             discover: Some(discover),
+            fresh,
             default_rx: Self::spawn_default(default),
             opaque_ports: Arc::new(opaque_ports),
             opaque_default_rx: Self::spawn_default(opaque_default),
@@ -173,7 +177,11 @@ where
                     }
                 });
 
-        AllowPolicy { dst, server }
+        let fresh = self
+            .fresh
+            .as_ref()
+            .map(|f| f.sender(dst.port()).subscribe());
+        AllowPolicy { dst, server, fresh }
     }
 }
 

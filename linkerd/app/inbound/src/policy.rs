@@ -1,6 +1,7 @@
 mod api;
 mod config;
 pub mod defaults;
+mod freshness;
 mod http;
 mod store;
 mod tcp;
@@ -11,8 +12,8 @@ pub(crate) use self::store::Store;
 pub use self::{
     config::Config,
     http::{
-        HttpInvalidPolicy, HttpRouteInvalidRedirect, HttpRouteNotFound, HttpRouteRedirect,
-        HttpRouteUnauthorized, NewHttpPolicy, PermitVariant, Permitted,
+        FusedHttpPolicy, HttpInvalidPolicy, HttpRouteInvalidRedirect, HttpRouteNotFound,
+        HttpRouteRedirect, HttpRouteUnauthorized, NewHttpPolicy, PermitVariant, Permitted,
     },
     tcp::NewTcpPolicy,
 };
@@ -47,6 +48,14 @@ pub trait GetPolicy {
     fn get_policy(&self, dst: OrigDstAddr) -> AllowPolicy;
 }
 
+/// A policy store may be held behind a pointer, so that a proxy serving many
+/// destination workloads (the DMA path) can keep one store per workload.
+impl<T: GetPolicy + ?Sized> GetPolicy for Arc<T> {
+    fn get_policy(&self, dst: OrigDstAddr) -> AllowPolicy {
+        (**self).get_policy(dst)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DefaultPolicy {
     Allow(ServerPolicy),
@@ -57,6 +66,7 @@ pub enum DefaultPolicy {
 pub struct AllowPolicy {
     dst: OrigDstAddr,
     server: Cached<watch::Receiver<ServerPolicy>>,
+    fresh: Option<watch::Receiver<bool>>,
 }
 
 /// Describes an authorized non-HTTP connection.
@@ -103,11 +113,38 @@ impl From<DefaultPolicy> for ServerPolicy {
 // === impl AllowPolicy ===
 
 impl AllowPolicy {
+    pub fn http_ready(&self) -> bool {
+        self.fresh.as_ref().is_none_or(|f| *f.borrow()) && self.routes().is_some()
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.fresh.as_ref().is_none_or(|f| *f.borrow())
+    }
+    /// A grant is fixed for this RPC. Policy changes or a closed controller
+    /// stream wake and retire its response body; no caller is retargeted.
+    pub fn invalidated(mut self) -> impl std::future::Future<Output = ()> + Send {
+        self.server.borrow_and_update();
+        if let Some(f) = &mut self.fresh {
+            f.borrow_and_update();
+        }
+        async move {
+            if !self.current() {
+                return;
+            }
+            tokio::select! {
+                _=self.server.changed()=>{},
+                _=async {match &mut self.fresh {Some(f)=>{let _=f.changed().await;},None=>std::future::pending().await}}=>{},
+            }
+        }
+    }
     #[cfg(any(test, fuzzing, feature = "test-util"))]
     pub fn for_test(dst: OrigDstAddr, server: ServerPolicy) -> (Self, watch::Sender<ServerPolicy>) {
         let (tx, server) = watch::channel(server);
         let server = Cached::uncached(server);
-        let p = Self { dst, server };
+        let p = Self {
+            dst,
+            server,
+            fresh: None,
+        };
         (p, tx)
     }
 
@@ -150,7 +187,7 @@ impl AllowPolicy {
         }
     }
 
-    async fn changed(&mut self) {
+    pub async fn changed(&mut self) {
         if self.server.changed().await.is_err() {
             // If the sender was dropped, then there can be no further changes.
             futures::future::pending::<()>().await;
@@ -166,6 +203,52 @@ impl AllowPolicy {
             Protocol::Grpc(grpc) => Some(Routes::Grpc(grpc.clone())),
             _ => None,
         }
+    }
+}
+
+/// Connection-level authorization for the fused DMA (dmesh) path.
+///
+/// The dmesh fused stack applies the destination's inbound authorization once
+/// per connection: there is no mTLS handshake, so the source workload identity
+/// is carried in `tls` as a pre-attested peer (see `DmeshTarget`). This reuses
+/// the exact per-authorization decision of the normal inbound path
+/// ([`is_authorized`]). For HTTP/gRPC services, whose authorizations are
+/// per-route, a connection is permitted if the client is authorized by ANY
+/// route rule; each request is then authorized against its own route by
+/// [`FusedHttpPolicy`]. A server whose protocol is detected (`Detect`, a
+/// `Server` without `proxyProtocol`) carries both kinds: the connection is
+/// permitted by its TCP authorizations or by any HTTP route rule, because a
+/// route-scoped `AuthorizationPolicy` leaves the TCP authorizations empty
+/// while HTTP requests on the connection may still be authorized. Returns
+/// true if `client`/`tls` may reach the server behind `policy`.
+pub fn dmesh_connection_authorized(
+    policy: &AllowPolicy,
+    client_addr: Remote<ClientAddr>,
+    tls: &tls::ConditionalServerTls,
+) -> bool {
+    let server = policy.borrow();
+    let any = |authzs: &[Authorization]| authzs.iter().any(|a| is_authorized(a, client_addr, tls));
+    match &server.protocol {
+        Protocol::Detect {
+            http,
+            tcp_authorizations,
+            ..
+        } => {
+            any(tcp_authorizations)
+                || http
+                    .iter()
+                    .flat_map(|r| r.rules.iter())
+                    .any(|rule| any(&rule.policy.authorizations))
+        }
+        Protocol::Opaque(authzs) | Protocol::Tls(authzs) => any(authzs),
+        Protocol::Http1(routes) | Protocol::Http2(routes) => routes
+            .iter()
+            .flat_map(|r| r.rules.iter())
+            .any(|rule| any(&rule.policy.authorizations)),
+        Protocol::Grpc(routes) => routes
+            .iter()
+            .flat_map(|r| r.rules.iter())
+            .any(|rule| any(&rule.policy.authorizations)),
     }
 }
 

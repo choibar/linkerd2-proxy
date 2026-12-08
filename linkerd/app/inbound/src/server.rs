@@ -21,6 +21,32 @@ struct TcpEndpoint {
 // === impl Inbound ===
 
 impl Inbound<()> {
+    /// Node RPCs must discover their destination's policy before admission.
+    pub fn build_node_policies<C>(
+        &self,
+        workload: Arc<str>,
+        client: C,
+        backoff: ExponentialBackoff,
+        limits: ReceiveLimits,
+    ) -> impl policy::GetPolicy + Clone + Send + Sync + 'static
+    where
+        C: tonic::client::GrpcService<tonic::body::Body, Error = Error>
+            + Clone
+            + Unpin
+            + Send
+            + Sync
+            + 'static,
+        C::ResponseBody: http::Body<Data = tonic::codegen::Bytes, Error = Error> + Send + 'static,
+        C::Future: Send,
+    {
+        let mut config = self.config.policy.clone();
+        match &mut config {
+            policy::Config::Discover { default, .. } | policy::Config::Fixed { default, .. } => {
+                *default = policy::DefaultPolicy::Deny
+            }
+        }
+        config.build(workload, client, backoff, limits, true)
+    }
     pub fn build_policies<C>(
         &self,
         workload: Arc<str>,
@@ -38,7 +64,7 @@ impl Inbound<()> {
         self.config
             .policy
             .clone()
-            .build(workload, client, backoff, limits)
+            .build(workload, client, backoff, limits, false)
     }
 
     pub fn mk<A, I, P>(

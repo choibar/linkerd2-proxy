@@ -1,0 +1,29 @@
+[package]
+name = "dmesh-doca"
+version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+publish = { workspace = true }
+description = "Small DOCA initialization wrapper for linkerd2-proxy"
+
+[dependencies]
+dmesh-routing = { path = "../dmesh-routing" }
+dmesh-node-pool = { path = "../dmesh-node-pool" }
+bytes = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+linkerd-http-box = { path = "../http/box" }
+libc = "0.2"
+tracing = { workspace = true }
+async-trait = "0.1"
+linkerd-io = { path = "../io" }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

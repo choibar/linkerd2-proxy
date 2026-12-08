@@ -4,6 +4,8 @@
 resolver = "2"
 
 members = [
+    "dmesh-router",
+    "vendor/h2",
     "hyper-balance",
     "linkerd/addr",
     "linkerd/app/admin",
@@ -16,6 +18,9 @@ members = [
     "linkerd/app",
     "linkerd/conditional",
     "linkerd/distribute",
+    "linkerd/doca",
+    "linkerd/dmesh-routing",
+    "linkerd/dmesh-node-pool",
     "linkerd/dns/name",
     "linkerd/dns",
     "linkerd/duplex",
@@ -30,6 +35,7 @@ members = [
     "linkerd/http/classify",
     "linkerd/http/detect",
     "linkerd/http/h2",
+    "linkerd/http/nghttp2",
     "linkerd/http/insert",
     "linkerd/http/metrics",
     "linkerd/http/override-authority",
@@ -90,9 +96,19 @@ members = [
     "spiffe-proto",
 ]
 
+# Thin LTO over 16 codegen units: the binary crate rebuilds in ~6 min instead
+# of ~18, at ~5% less capacity. Use for iteration; benchmark with `perf`.
 [profile.release]
 debug = 1
-lto = true
+lto = "thin"
+codegen-units = 16
+
+# Benchmark builds (`cargo build --profile perf`, target/perf/): fat LTO over
+# one codegen unit, the settings every earlier benchmark used.
+[profile.perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 [workspace.package]
 version = "0.1.0"
@@ -155,3 +171,10 @@ version = "0.20.0"
 version = "0.10"
 default-features = false
 features = ["std", "std_rng", "sys_rng"]
+
+# Local fork of hyper for DPUMesh experiments (vendored from crates.io 1.10.1).
+# All graph edges to hyper@1.x now resolve to this path; edit vendor/hyper/src
+# and cargo rebuilds dependents automatically.
+[patch.crates-io]
+hyper = { path = "vendor/hyper" }
+h2 = { path = "vendor/h2" }

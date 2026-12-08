@@ -4,6 +4,97 @@ use linkerd_app_core::{svc::Service, Infallible};
 use linkerd_http_box::BoxBody;
 use linkerd_proxy_server_policy::{LocalRateLimit, RateLimitError};
 
+#[tokio::test]
+async fn shared_node_backend_enforces_each_callers_ip_identity_and_updated_policy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let allowed_id = "caller.bench.serviceaccount.identity.linkerd.cluster.local";
+    let auth = Authorization {
+        networks: vec![std::net::IpAddr::from([10, 1, 0, 2]).into()],
+        authentication: Authentication::TlsAuthenticated {
+            identities: [allowed_id.to_string()].into(),
+            suffixes: vec![],
+        },
+        meta: Meta::new_default("allowed"),
+    };
+    let server = ServerPolicy {
+        protocol: Protocol::Http2(Arc::new([http::default(Arc::new([auth]))])),
+        meta: Meta::new_default("node"),
+        local_rate_limit: Default::default(),
+    };
+    let (policy, tx) = AllowPolicy::for_test(
+        OrigDstAddr("10.1.0.1:8080".parse().unwrap()),
+        server.clone(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let backend = svc::mk(move |_: ::http::Request<BoxBody>| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<_, Error>(::http::Response::new(BoxBody::empty())) }
+    });
+    for (ip, id, allowed) in [
+        ("10.1.0.2", allowed_id, true),
+        ("10.1.0.3", allowed_id, false),
+        (
+            "10.1.0.2",
+            "other.bench.serviceaccount.identity.linkerd.cluster.local",
+            false,
+        ),
+    ] {
+        let client = Remote(ClientAddr(format!("{ip}:0").parse().unwrap()));
+        let tls = Conditional::Some(tls::ServerTls::Established {
+            client_id: Some(id.parse().unwrap()),
+            negotiated_protocol: None,
+        });
+        let mut service = FusedHttpPolicy::new(
+            backend.clone(),
+            policy.clone(),
+            client,
+            tls,
+            HttpAuthzMetrics::default(),
+        );
+        let response = service
+            .call(::http::Request::new(BoxBody::empty()))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if allowed {
+                ::http::StatusCode::OK
+            } else {
+                ::http::StatusCode::FORBIDDEN
+            }
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let invalidated = policy.clone().invalidated();
+    tx.send_replace(ServerPolicy {
+        protocol: Protocol::Http2(Arc::new([])),
+        ..server
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(100), invalidated)
+        .await
+        .unwrap();
+    let mut service = FusedHttpPolicy::new(
+        backend,
+        policy,
+        Remote(ClientAddr("10.1.0.2:0".parse().unwrap())),
+        Conditional::Some(tls::ServerTls::Established {
+            client_id: Some(allowed_id.parse().unwrap()),
+            negotiated_protocol: None,
+        }),
+        HttpAuthzMetrics::default(),
+    );
+    assert_eq!(
+        service
+            .call(::http::Request::new(BoxBody::empty()))
+            .await
+            .unwrap()
+            .status(),
+        ::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 macro_rules! conn {
     ($client:expr, $dst:expr) => {{
         ConnectionMeta {

@@ -4,9 +4,13 @@
 #![allow(opaque_hidden_inferred_bound)]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "doca")]
+pub mod dmesh;
 pub mod dst;
 pub mod env;
 pub mod identity;
+#[cfg(feature = "doca")]
+mod node_pool;
 pub mod policy;
 pub mod spire;
 pub mod tap;
@@ -21,7 +25,7 @@ use linkerd_app_core::{
     dns, drain,
     metrics::{legacy::FmtMetrics, prom},
     serve,
-    svc::Param,
+    svc::{self, Param},
     tls_info,
     transport::{addrs::*, listen::Bind},
     Error, ProxyRuntime,
@@ -64,6 +68,9 @@ pub struct Config {
     pub tap: tap::Config,
     pub trace_collector: trace_collector::Config,
 
+    /// Ownership of sharded datapath metrics, coupled to tracing's scope.
+    pub worker_scope: metrics::WorkerScope,
+
     /// Grace period for graceful shutdowns.
     ///
     /// If the proxy does not shut down gracefully within this timeout, it will
@@ -82,6 +89,16 @@ pub struct App {
     outbound_addr_additional: Option<Local<ServerAddr>>,
     start_proxy: Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
     tap: tap::Tap,
+    #[cfg(feature = "doca")]
+    dmesh_outbound: std::sync::Arc<
+        dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync,
+    >,
+    #[cfg(feature = "doca")]
+    dmesh_policies: dmesh::DmeshGetPolicy,
+    #[cfg(feature = "doca")]
+    dmesh_http_wrap: dmesh::DmeshHttpWrap,
+    #[cfg(feature = "doca")]
+    dmesh_drain: drain::Watch,
 }
 
 // === impl Config ===
@@ -89,6 +106,11 @@ pub struct App {
 impl Config {
     pub fn try_from_env() -> Result<Self, env::EnvError> {
         env::Env.try_config()
+    }
+
+    pub fn with_worker_scope(mut self, scope: metrics::WorkerScope) -> Self {
+        self.worker_scope = scope;
+        self
     }
 
     /// Build an application.
@@ -118,6 +140,12 @@ impl Config {
         BAdmin: Bind<ServerConfig, BoundAddrs = Local<ServerAddr>> + Clone + 'static,
         BAdmin::Addrs: Param<Remote<ClientAddr>> + Param<Local<ServerAddr>> + Param<AddrPair>,
     {
+        let worker_metrics = self.worker_scope == metrics::WorkerScope::Private;
+        let worker_reports = metrics::legacy::Aggregate::default();
+        #[cfg(feature = "doca")]
+        if std::env::var("DPUMESH_PEER_POOL").as_deref() == Ok("node-h2") {
+            admin::Readiness::set_transport_check(dmesh_doca::node_pool::transport_ready);
+        }
         let Config {
             admin,
             dns,
@@ -236,6 +264,40 @@ impl Config {
             policies.limits,
         );
 
+        // An inbound policy store for a destination's workload: this proxy is
+        // the inbound enforcement point of every destination its DMA path
+        // serves (see `dmesh::dst_pods`).
+        #[cfg(feature = "doca")]
+        let dmesh_workload_policies: std::sync::Arc<
+            dyn Fn(
+                    std::sync::Arc<str>,
+                ) -> std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>
+                + Send
+                + Sync,
+        > = {
+            let inbound = inbound.clone();
+            let client = policies.client.clone();
+            let backoff = policies.backoff;
+            let limits = policies.limits;
+            std::sync::Arc::new(move |workload| {
+                if dmesh_doca::node_pool_http::enabled() {
+                    std::sync::Arc::new(inbound.build_node_policies(
+                        workload,
+                        client.clone(),
+                        backoff,
+                        limits,
+                    ))
+                } else {
+                    std::sync::Arc::new(inbound.build_policies(
+                        workload,
+                        client.clone(),
+                        backoff,
+                        limits,
+                    ))
+                }
+            })
+        };
+
         let outbound_policies = outbound.build_policies(
             policies.workload.clone(),
             policies.client.clone(),
@@ -267,7 +329,133 @@ impl Config {
             .bind(&outbound.config().proxy.server)
             .expect("Failed to bind outbound listener");
         let outbound_metrics = outbound.metrics();
+        // Second outbound instantiation over I = DmeshIo, fed by the DMA path.
+        // `mk` consumes `self`, so clone the (cloneable) Outbound and policies.
+        #[cfg(feature = "doca")]
+        let dmesh_outbound: std::sync::Arc<
+            dyn Fn() -> svc::ArcNewTcp<dmesh::DmeshTarget, dmesh_doca::DmeshIo> + Send + Sync,
+        > = {
+            let out = outbound.clone();
+            let profiles = dst.profiles.clone();
+            let policies = outbound_policies.clone();
+            let resolve = dst.resolve.clone();
+            let reports = worker_reports.clone();
+            let retain_idle = admin.metrics_retain_idle;
+            // Pools/connectors capture this stack's logical worker. Sharing
+            // stacks would merge workers again even on a multi-thread runtime.
+            std::sync::Arc::new(move || {
+                let out = if worker_metrics {
+                    // Construct fresh legacy stores AND Prometheus families;
+                    // cloning the existing metrics would retain shared locks.
+                    out.clone().with_worker_metrics(retain_idle, &reports)
+                } else {
+                    out.clone()
+                };
+                out.mk(profiles.clone(), policies.clone(), resolve.clone())
+            })
+        };
         let outbound = outbound.mk(dst.profiles.clone(), outbound_policies, dst.resolve.clone());
+
+        // Inbound authorization lookup for the fused dmesh authz gate: a closure
+        // over the inbound policy client so `dmesh::serve` can enforce the
+        // selected destination's AuthorizationPolicy per HTTP request.
+        #[cfg(feature = "doca")]
+        let dmesh_policies: dmesh::DmeshGetPolicy = {
+            let own = inbound_policies.clone();
+            let workloads = dmesh::inbound_workloads_from_env();
+            // The policy controller keeps a pod's policy under the pod's
+            // workload and port, not under the Service a flow dialed.
+            let pods = dmesh::dst_pods(dst.profiles.clone(), dst.resolve.clone());
+            // Per destination, the store of its current workload: a rollout
+            // replaces it, so the old pod's policy watches end with it.
+            let stores = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                (OrigDstAddr, Option<std::sync::Arc<str>>),
+                (
+                    std::sync::Arc<str>,
+                    std::sync::Arc<dyn inbound::policy::GetPolicy + Send + Sync>,
+                ),
+            >::new()));
+            std::sync::Arc::new(
+                move |dst: OrigDstAddr,
+                      selected_workload: Option<dmesh::DmeshPolicyWorkload>|
+                      -> dmesh::DmeshPolicyFuture {
+                    // An entry in DMESH_INBOUND_WORKLOADS wins over the discovered pod.
+                    // Signed node bindings must always use the verified Pod workload.
+                    // Environment overrides remain available for ordinary DMA paths.
+                    let binding = selected_workload.as_ref().and_then(|w| w.binding.clone());
+                    let listed = if binding.is_some() {
+                        None
+                    } else {
+                        workloads.get(&dst.ip()).cloned()
+                    };
+                    // An endpoint chosen by routing/LB already identifies the exact
+                    // Pod and endpoint port. Never resolve the Service a second time.
+                    let pod = selected_workload
+                        .map(|selected| dmesh::DstPod::Pod(dst, selected.workload));
+                    let lookup = if pod.is_none() { Some(pods(dst)) } else { None };
+                    let (own, stores, new_store) =
+                        (own.clone(), stores.clone(), dmesh_workload_policies.clone());
+                    Box::pin(async move {
+                        let resolved = match pod {
+                            Some(pod) => pod,
+                            None => lookup.expect("destination lookup").await,
+                        };
+                        let (pod, discovered) = match resolved {
+                            dmesh::DstPod::Pod(pod, workload) => (pod, Some(workload)),
+                            dmesh::DstPod::Unmeshed if listed.is_none() => {
+                                return dmesh::DmeshInbound::Unmeshed
+                            }
+                            dmesh::DstPod::Unknown if listed.is_none() => {
+                                return dmesh::DmeshInbound::Unknown
+                            }
+                            dmesh::DstPod::Unmeshed | dmesh::DstPod::Unknown => (dst, None),
+                        };
+                        let Some(workload) = listed.or(discovered) else {
+                            return dmesh::DmeshInbound::Policy(
+                                inbound::policy::GetPolicy::get_policy(&own, dst),
+                            );
+                        };
+                        let store = {
+                            let mut stores = stores.lock().expect("policy stores");
+                            let key = (dst, binding);
+                            match stores.get(&key) {
+                                Some((current, store)) if *current == workload => store.clone(),
+                                _ => {
+                                    // Bound watches retained by shared-node routing stacks.
+                                    if key.1.is_some() && stores.len() >= 128 {
+                                        if let Some(old) =
+                                            stores.keys().find(|k| k.1.is_some()).cloned()
+                                        {
+                                            stores.remove(&old);
+                                        }
+                                    }
+                                    tracing::info!(policy_dst=%pod,service_binding=?key.1,policy_workload=%workload,"dmesh inbound policy watch");
+                                    let store = new_store(workload.clone());
+                                    stores.insert(key, (workload, store.clone()));
+                                    store
+                                }
+                            }
+                        };
+                        dmesh::DmeshInbound::Policy(inbound::policy::GetPolicy::get_policy(
+                            &store, pod,
+                        ))
+                    })
+                },
+            )
+        };
+
+        // The inbound role of each selected endpoint's HTTP service.
+        #[cfg(feature = "doca")]
+        let dmesh_http_wrap: dmesh::DmeshHttpWrap = {
+            let metrics = inbound_metrics.http_authz.clone();
+            std::sync::Arc::new(move |target, policy| {
+                inbound::fused::http_wrap(target.clone(), policy, metrics.clone())
+            })
+        };
+
+        // Keep a drain subscriber for the dmesh acceptor (spawned post-build).
+        #[cfg(feature = "doca")]
+        let dmesh_drain = drain_rx.clone();
 
         // Build a task that initializes and runs the proxy stacks.
         let start_proxy = {
@@ -305,6 +493,7 @@ impl Config {
                 // The prom registry reports an "# EOF" at the end of its export, so
                 // it should be emitted last.
                 .and_report(prom::Report::from(registry));
+            let report = worker_reports.with_primary(report, worker_metrics);
             info_span!("admin").in_scope(move || {
                 admin.build(
                     bind_admin,
@@ -330,6 +519,14 @@ impl Config {
             outbound_addr_additional,
             start_proxy,
             tap,
+            #[cfg(feature = "doca")]
+            dmesh_outbound,
+            #[cfg(feature = "doca")]
+            dmesh_policies,
+            #[cfg(feature = "doca")]
+            dmesh_http_wrap,
+            #[cfg(feature = "doca")]
+            dmesh_drain,
         })
     }
 
@@ -354,6 +551,41 @@ impl Config {
 impl App {
     pub fn admin_addr(&self) -> Local<ServerAddr> {
         self.admin.listen_addr
+    }
+
+    /// Spawn the DMA (dmesh) acceptor: DMA-received connections are driven
+    /// through the outbound stack. `events` is the driver's event stream and
+    /// `registrar` binds per-connection IO handles back to the driver.
+    #[cfg(feature = "doca")]
+    pub fn spawn_dmesh(
+        &self,
+        worker: usize,
+        events: mpsc::UnboundedReceiver<dmesh_doca::DmeshEvent>,
+        registrar: dmesh_doca::Registrar,
+    ) {
+        tokio::spawn(self.dmesh_serve_future(worker, events, registrar));
+    }
+
+    /// The dmesh acceptor as a bare future, so a sharded deployment can run it
+    /// (plus its driver) on a dedicated per-worker current_thread runtime
+    /// instead of the shared multi-thread runtime (DMESH_SHARDED=1).
+    #[cfg(feature = "doca")]
+    pub fn dmesh_serve_future(
+        &self,
+        worker: usize,
+        events: mpsc::UnboundedReceiver<dmesh_doca::DmeshEvent>,
+        registrar: dmesh_doca::Registrar,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let outbound = self.dmesh_outbound.clone();
+        let get_policy = self.dmesh_policies.clone();
+        let http_wrap = self.dmesh_http_wrap.clone();
+        let shutdown = self.dmesh_drain.clone().signaled();
+        dmesh_doca::backend::on_worker(worker, async move {
+            // Factory runs after entering the shard runtime; caches are local.
+            let outbound = outbound();
+            dmesh::serve(events, registrar, outbound, get_policy, http_wrap, shutdown).await;
+        })
+        .instrument(info_span!("dmesh").or_current())
     }
 
     pub fn inbound_addr(&self) -> Local<ServerAddr> {

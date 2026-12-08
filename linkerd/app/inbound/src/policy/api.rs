@@ -20,6 +20,7 @@ pub(super) struct Api<S> {
     limits: ReceiveLimits,
     default_detect_timeout: time::Duration,
     client: Client<S>,
+    fresh: Option<super::freshness::Flags>,
 }
 
 #[derive(Clone)]
@@ -41,12 +42,14 @@ where
         limits: ReceiveLimits,
         default_detect_timeout: time::Duration,
         client: S,
+        fresh: Option<super::freshness::Flags>,
     ) -> Self {
         Self {
             workload,
             limits,
             default_detect_timeout,
             client: Client::new(client),
+            fresh,
         }
     }
 
@@ -83,24 +86,27 @@ where
         let detect_timeout = self.default_detect_timeout;
         let limits = self.limits;
         let mut client = self.client.clone();
+        let fresh = self.fresh.as_ref().map(|f| f.sender(port));
         Box::pin(async move {
             let rsp = LimitReceiveFuture::new(limits, client.watch_port(tonic::Request::new(req)))
                 .await?;
             Ok(rsp.map(move |s| {
-                s.map_ok(move |up| {
-                    // If the server returned an invalid server policy, we
-                    // default to using an invalid policy that causes all
-                    // requests to report an internal error.
-                    let policy = ServerPolicy::try_from(up).unwrap_or_else(|error| {
-                        tracing::warn!(%error, "Server misconfigured");
-                        INVALID_POLICY
-                            .get_or_init(|| ServerPolicy::invalid(detect_timeout))
-                            .clone()
-                    });
-                    tracing::debug!(?policy);
-                    policy
-                })
-                .boxed()
+                let stream = s
+                    .map_ok(move |up| {
+                        // If the server returned an invalid server policy, we
+                        // default to using an invalid policy that causes all
+                        // requests to report an internal error.
+                        let policy = ServerPolicy::try_from(up).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "Server misconfigured");
+                            INVALID_POLICY
+                                .get_or_init(|| ServerPolicy::invalid(detect_timeout))
+                                .clone()
+                        });
+                        tracing::debug!(?policy);
+                        policy
+                    })
+                    .boxed();
+                super::freshness::Watched::new(stream, fresh).boxed()
             }))
         })
     }

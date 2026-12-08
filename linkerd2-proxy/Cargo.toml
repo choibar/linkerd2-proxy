@@ -8,7 +8,14 @@ publish = { workspace = true }
 description = "The main proxy executable"
 
 [features]
-default = []
+default = ["allow-loopback", "doca"]
+allow-loopback = ["linkerd-app/allow-loopback"]
+doca = ["dmesh-doca", "linkerd-app/doca"]
+# tokio-console diagnostics. OFF by default: the tokio "tracing" feature
+# instruments every task poll, which costs throughput on the hot path even
+# with no subscriber attached (~2.4x at warn). Build with
+# `--features tokio-console` only for a diagnostic session, never for benches.
+tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 meshtls-rustls-aws-lc-fips = ["linkerd-rustls/rustls-aws-lc-fips"]
 log-streaming = ["linkerd-app/log-streaming"]
 pprof = ["linkerd-app/pprof"]
@@ -22,14 +29,19 @@ jemalloc-profiling = [
 futures = { version = "0.3", default-features = false }
 kubert-prometheus-tokio = { workspace = true, features = ["rt"] }
 linkerd-app = { path = "../linkerd/app" }
+dmesh-doca = { path = "../linkerd/doca", optional = true }
 linkerd-metrics = { path = "../linkerd/metrics" }
 linkerd-rustls = { path = "../linkerd/rustls" }
 linkerd-signal = { path = "../linkerd/signal" }
 num_cpus = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"] }
+console-subscriber = { version = "0.4", optional = true }
 tracing = { workspace = true }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+tikv-jemallocator = "0.6"
+
+[target.aarch64-unknown-linux-gnu.dependencies]
 tikv-jemallocator = "0.6"
 
 [lints.rust]

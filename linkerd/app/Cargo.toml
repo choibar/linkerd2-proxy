@@ -13,10 +13,12 @@ This is used by tests and the executable.
 
 [features]
 allow-loopback = ["linkerd-app-outbound/allow-loopback"]
+doca = ["dep:dmesh-doca", "linkerd-app-outbound/doca"]
 log-streaming = ["linkerd-app-admin/log-streaming"]
 pprof = ["linkerd-app-admin/pprof"]
 
 [dependencies]
+dmesh-doca = { path = "../doca", optional = true }
 futures = { version = "0.3", default-features = false }
 hyper-util = { workspace = true }
 linkerd-app-admin = { path = "./admin" }
@@ -38,4 +40,5 @@ tower = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+linkerd-app-inbound = { path = "./inbound", features = ["test-util"] }
 tempfile = "3"
