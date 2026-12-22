@@ -9,14 +9,10 @@
 //! policy, mTLS or telemetry — just hyper's h2 server, a routing-table lookup,
 //! and hyper's client. That makes it the floor against which the proxy's L7
 //! cost is measured on an identical datapath.
-//!
-//! Startup mirrors `linkerd2-proxy/src/main.rs`: the DOCA device is opened and
-//! the comch server started before the runtime exists, then the driver and the
-//! acceptor are spawned onto it.
 
 use std::sync::Arc;
 
-use dmesh_doca::{DmeshDoca, Driver};
+use dmesh_doca::{Driver, Worker};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -53,35 +49,24 @@ fn main() {
         }
     };
 
-    // Stage 1 (pre-runtime): probe DOCA and start the comch server the host
-    // shim connects to. The datapath is driven asynchronously in stage 2.
-    match dmesh_doca::initialize() {
-        Ok(report) => info!("{}", report.log_summary()),
+    // The hardware comes first: without it there is nothing to run.
+    let worker = match Worker::create_all(&cfg.dev_pci, &cfg.rep_pci, &cfg.server_name, 1) {
+        Ok(mut workers) => workers.remove(0),
         Err(error) => {
             eprintln!("DOCA initialization failure: {error}");
             std::process::exit(1);
         }
-    }
-    let doca = match DmeshDoca::initialize(&cfg.dev_pci, &cfg.rep_pci, &cfg.server_name) {
-        Ok(doca) => {
-            info!(
-                server = %cfg.server_name, dev = %cfg.dev_pci, rep = %cfg.rep_pci,
-                backend_proto = ?cfg.backend_proto,
-                "dmesh comch server started"
-            );
-            doca
-        }
-        Err(error) => {
-            eprintln!("DOCA comch initialization failure: {error}");
-            std::process::exit(1);
-        }
     };
+    info!(
+        server = %cfg.server_name, dev = %cfg.dev_pci, rep = %cfg.rep_pci,
+        backend_proto = ?cfg.backend_proto,
+        "host processes can connect"
+    );
 
     runtime(cfg.cores).block_on(async move {
-        // Stage 2: the driver owns the DOCA progress engines and emits
-        // connection events; the acceptor turns them into served connections.
+        // The driver announces the flows; the acceptor serves them.
         let (tx, rx) = mpsc::unbounded_channel();
-        let (driver, registrar) = Driver::new(doca, tx);
+        let (driver, registrar) = Driver::new(worker, tx);
         tokio::spawn(async move {
             match driver.run().await {
                 Ok(()) => warn!("dmesh driver exited"),

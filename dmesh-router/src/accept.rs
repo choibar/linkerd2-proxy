@@ -54,7 +54,7 @@ pub async fn serve(
                 // The driver pumps received DMA segments into this handle and
                 // publishes what the stack writes; without the registration the
                 // connection would never carry bytes.
-                if registrar.send((slot, handle)).is_err() {
+                if registrar.send((slot, flow.key, handle)).is_err() {
                     warn!("dmesh driver gone; stopping acceptor");
                     return;
                 }
@@ -78,27 +78,21 @@ pub async fn serve(
                 let span = debug_span!("dmesh", slot, src = %flow.src, dst = %flow.dst);
                 serve_client(io, ctx, span);
             }
-            DmeshEvent::InfraReady => info!("dmesh infrastructure ready"),
+            DmeshEvent::WorkerReady => info!("dmesh worker ready"),
             DmeshEvent::ConnClosed(slot) => debug!(slot, "dmesh connection closed"),
-            DmeshEvent::ConnError(slot) => warn!(slot, "dmesh connection setup failed"),
-            // Same shape as the proxy's stats line, so benchmark output from
-            // the two data planes can be compared directly.
+            // The connection's task ends with its IO, and one worker migrates none.
+            DmeshEvent::ConnDraining(_) | DmeshEvent::ConnMigrate(_) => {}
+            // As the proxy logs it, so that the two can be compared.
             DmeshEvent::Stats {
-                elapsed_ms,
-                recv_msgs,
-                recv_bytes,
-                sent_msgs,
-                dma_pending,
-                dma_dropped,
+                elapsed,
+                copies,
+                bytes,
             } => {
-                let secs = elapsed_ms as f64 / 1000.0;
+                let seconds = elapsed.as_secs_f64();
                 info!(
-                    recv_msgs_per_s = (recv_msgs as f64 / secs) as i64,
-                    recv_gbps = format_args!("{:.2}", (recv_bytes as f64 * 8.0) / secs / 1e9),
-                    sent_msgs_per_s = (sent_msgs as f64 / secs) as i64,
-                    dma_pending,
-                    dma_dropped,
-                    "dmesh datapath stats"
+                    copies_per_s = (copies as f64 / seconds) as u64,
+                    gbps = format_args!("{:.2}", bytes as f64 * 8.0 / seconds / 1e9),
+                    "dmesh received from the host"
                 )
             }
         }

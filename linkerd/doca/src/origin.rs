@@ -1,5 +1,5 @@
 //! Verified source Pod identity. Native Host flow metadata is not its authority.
-use std::os::raw::{c_char, c_void};
+use std::ffi::c_char;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerOrigin {
@@ -13,8 +13,8 @@ pub struct PeerOrigin {
     pub service: String,
 }
 
+/// `struct peer_flow_origin`
 #[repr(C)]
-#[derive(Clone)]
 pub(crate) struct WireOrigin {
     session_id: u64,
     session_epoch: u64,
@@ -27,12 +27,13 @@ pub(crate) struct WireOrigin {
 }
 
 impl WireOrigin {
-    pub(crate) fn decode(&self) -> Result<PeerOrigin, ()> {
-        let text = |value: &[c_char]| -> Result<String, ()> {
-            let end = value.iter().position(|byte| *byte == 0).ok_or(())?;
-            String::from_utf8(value[..end].iter().map(|byte| *byte as u8).collect()).map_err(|_| ())
+    /// `None` when a field is not a terminated UTF-8 string.
+    pub(crate) fn decode(&self) -> Option<PeerOrigin> {
+        let text = |field: &[c_char]| -> Option<String> {
+            let end = field.iter().position(|byte| *byte == 0)?;
+            String::from_utf8(field[..end].iter().map(|byte| *byte as u8).collect()).ok()
         };
-        Ok(PeerOrigin {
+        Some(PeerOrigin {
             session_id: self.session_id,
             session_epoch: self.session_epoch,
             generation: self.generation,
@@ -43,16 +44,19 @@ impl WireOrigin {
             service: text(&self.service)?,
         })
     }
-    pub(crate) fn encode(origin: &PeerOrigin) -> Result<Self, ()> {
-        fn copy(dst: &mut [c_char], src: &str) -> Result<(), ()> {
-            if src.len() >= dst.len() || src.as_bytes().contains(&0) {
-                return Err(());
+
+    /// `None` when a string does not fit its field.
+    pub(crate) fn encode(origin: &PeerOrigin) -> Option<Self> {
+        fn copy(field: &mut [c_char], text: &str) -> Option<()> {
+            if text.len() >= field.len() || text.as_bytes().contains(&0) {
+                return None;
             }
-            for (out, byte) in dst.iter_mut().zip(src.bytes()) {
-                *out = byte as c_char;
+            for (to, from) in field.iter_mut().zip(text.bytes()) {
+                *to = from as c_char;
             }
-            Ok(())
+            Some(())
         }
+        // SAFETY: integers and byte arrays, for which zero is a value.
         let mut raw: Self = unsafe { std::mem::zeroed() };
         raw.session_id = origin.session_id;
         raw.session_epoch = origin.session_epoch;
@@ -62,7 +66,7 @@ impl WireOrigin {
         copy(&mut raw.namespace, &origin.namespace)?;
         copy(&mut raw.service_account, &origin.service_account)?;
         copy(&mut raw.service, &origin.service)?;
-        Ok(raw)
+        Some(raw)
     }
 }
 
@@ -111,33 +115,4 @@ pub async fn scope<F: std::future::Future>(origin: Option<PeerOrigin>, future: F
 }
 pub fn sync_scope<T>(origin: Option<PeerOrigin>, f: impl FnOnce() -> T) -> T {
     CURRENT.sync_scope(origin, f)
-}
-
-extern "C" {
-    fn dmesh_dispatch_flow_origin(objects: *mut c_void, slot: u32, out: *mut WireOrigin) -> i32;
-}
-
-pub(crate) unsafe fn read(objects: *mut c_void, slot: usize) -> Result<Option<PeerOrigin>, ()> {
-    let mut raw: WireOrigin = std::mem::zeroed();
-    match dmesh_dispatch_flow_origin(objects, slot as u32, &mut raw) {
-        0 => Ok(None),
-        1 => {
-            let text = |value: &[c_char]| -> Result<String, ()> {
-                let end = value.iter().position(|byte| *byte == 0).ok_or(())?;
-                let bytes: Vec<u8> = value[..end].iter().map(|byte| *byte as u8).collect();
-                String::from_utf8(bytes).map_err(|_| ())
-            };
-            Ok(Some(PeerOrigin {
-                session_id: raw.session_id,
-                session_epoch: raw.session_epoch,
-                generation: raw.generation,
-                channel_slot: raw.channel_slot,
-                pod_uid: text(&raw.pod_uid)?,
-                namespace: text(&raw.namespace)?,
-                service_account: text(&raw.service_account)?,
-                service: text(&raw.service)?,
-            }))
-        }
-        _ => Err(()),
-    }
 }

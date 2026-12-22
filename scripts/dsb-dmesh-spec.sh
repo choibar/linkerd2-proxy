@@ -14,7 +14,7 @@ setsid ./target/release/mock-identity    > $LOG/mock-identity.log 2>&1 </dev/nul
 setsid ./target/release/mock-destination > $LOG/mock-destination.log 2>&1 </dev/null &
 setsid ./target/release/mock-policy      > $LOG/mock-policy.log 2>&1 </dev/null &
 for p in 8087 8088 8089; do for i in $(seq 1 50); do (echo > /dev/tcp/127.0.0.1/$p) 2>/dev/null && break; sleep 0.2; done; done
-DMESH_NO_TEARDOWN=1 DMESH_SHARDED=1 DMESH_NUM_WORKERS=$W LINKERD2_PROXY_CORES=1 \
+DMESH_SHARDED=1 DMESH_NUM_WORKERS=$W LINKERD2_PROXY_CORES=1 \
   LINKERD2_PROXY_ADMIN_LISTEN_ADDR=127.0.0.1:4991 LINKERD2_PROXY_INBOUND_LISTEN_ADDR=127.0.0.1:5143 \
   setsid taskset -c $((16-W))-15 ./target/release/linkerd2-proxy > $LOG/dproxy.log 2>&1 </dev/null &
 for i in $(seq 1 25); do [ "$(grep -ac 'Started DOCA comch server' $LOG/dproxy.log 2>/dev/null)" -ge "$W" ] && break; sleep 1; done

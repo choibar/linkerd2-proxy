@@ -98,12 +98,10 @@ async fn client_for(
         tracing::Span::none(),
     );
 
-    let (tx, conn) = hyper::client::conn::http2::handshake(
-        TokioExecutor::new(),
-        TokioIo::new(client_side),
-    )
-    .await
-    .expect("client handshake");
+    let (tx, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_side))
+            .await
+            .expect("client handshake");
     tokio::spawn(conn);
     tx
 }

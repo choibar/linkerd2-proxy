@@ -15,21 +15,23 @@ use tokio::sync::watch;
 
 mod breaker;
 pub mod concrete;
-mod endpoint;
-#[cfg(feature = "doca")]
-mod dmesh_pool;
-#[cfg(feature = "doca")]
-mod dmesh_policy;
 #[cfg(feature = "doca")]
 mod dmesh_origin;
 #[cfg(feature = "doca")]
+mod dmesh_policy;
+#[cfg(feature = "doca")]
+mod dmesh_pool;
+#[cfg(feature = "doca")]
 mod dmesh_remote_pool;
+mod endpoint;
 mod handle_proxy_error_headers;
 pub mod logical;
 mod require_id_header;
 mod retry;
 mod server;
 
+#[cfg(feature = "doca")]
+pub use self::dmesh_policy::{labeled_pod_workload, pod_workload};
 pub use self::logical::{policy, profile, LogicalAddr, Routes};
 pub(crate) use self::require_id_header::IdentityRequired;
 pub use linkerd_app_core::proxy::http::{self as http, *};

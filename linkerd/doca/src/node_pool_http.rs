@@ -520,7 +520,7 @@ pub async fn request(
     let (SocketAddr::V4(original), SocketAddr::V4(endpoint)) = (original, endpoint) else {
         return Err(unavailable().into());
     };
-    let wire_origin = WireOrigin::encode(origin).map_err(|_| unavailable())?;
+    let wire_origin = WireOrigin::encode(origin).ok_or_else(unavailable)?;
     let mut raw = unsafe { std::mem::zeroed() };
     if unsafe {
         peer_node_rpc_local(

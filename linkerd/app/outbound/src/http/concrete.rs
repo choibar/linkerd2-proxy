@@ -185,8 +185,8 @@ impl<T> svc::Param<svc::queue::Timeout> for Endpoint<T> {
 impl<T> svc::Param<svc::queue::Direct> for Endpoint<T> {
     fn param(&self) -> svc::queue::Direct {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED
-            .get_or_init(|| std::env::var("DMESH_QUEUE_DIRECT").map_or(true, |v| v != "0"));
+        let enabled =
+            *ENABLED.get_or_init(|| std::env::var("DMESH_QUEUE_DIRECT").map_or(true, |v| v != "0"));
         let Remote(ServerAddr(addr)) = self.addr;
         svc::queue::Direct(enabled && dmesh_doca::backend::is_dma(&addr))
     }

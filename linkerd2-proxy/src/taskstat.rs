@@ -186,7 +186,7 @@ pub async fn report(worker: usize) {
         line("taskstat", "thread", &total);
         last = (Instant::now(), counts);
         // Each counted client connection's cumulative flow statistics.
-        for (slot, c) in dmesh_doca::flowstats::snapshot_all(worker) {
+        for (slot, c) in dmesh_doca::flowstats::snapshot(worker) {
             eprintln!(
                 "taskflow unix_ns={now} worker={worker} slot={slot} requests={} cpu_ns={} \
                  instructions={}",

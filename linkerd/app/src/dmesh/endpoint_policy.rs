@@ -1,4 +1,4 @@
-//! Keep source identity per connection and authorize the selected Pod per RPC.
+//! Enforces the inbound policy of the Pod each request is routed to.
 //!
 //! A connection remembers, for each endpoint its requests were routed to (the
 //! endpoint's address, Pod workload and transport service), what the first
@@ -10,7 +10,7 @@
 //! once per connection and endpoint, not per request.
 use super::{DmeshGetPolicy, DmeshHttpWrap, DmeshInbound, DmeshTarget};
 use linkerd_app_core::{
-    proxy::http,
+    proxy::http::{self, conn_wrap},
     svc::{self, Param, ServiceExt},
     tls,
     transport::{ClientAddr, OrigDstAddr, Remote},
@@ -20,10 +20,68 @@ use linkerd_app_inbound::policy::{dmesh_connection_authorized, AllowPolicy};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
 };
 
+type Request = http::Request<http::BoxBody>;
+type Response = http::Response<http::BoxBody>;
+
 /// Endpoints a connection remembers; past this the oldest is forgotten.
-const ENDPOINTS: usize = 32;
+const ENDPOINTS_MAX: usize = 32;
+
+/// How long the first request to an endpoint waits for the policy controller's
+/// first answer. The proxy's default policy holds after that.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+const POLICY_DENIED: &str = "dmesh selected Pod inbound policy denied";
+const POD_UNKNOWN: &str = "dmesh selected destination Pod unknown";
+
+/// The wrapper of a connection's HTTP service, and the authorization of a
+/// connection that turns out not to be HTTP.
+pub(super) fn wrappers(
+    target: DmeshTarget,
+    get_policy: DmeshGetPolicy,
+    http_wrap: DmeshHttpWrap,
+) -> (conn_wrap::Wrap, conn_wrap::OpaqueAuthorization) {
+    let opaque: conn_wrap::OpaqueAuthorization = {
+        let (target, get_policy) = (target.clone(), get_policy.clone());
+        Arc::new(move || Box::pin(authorize_opaque(target.clone(), get_policy.clone())))
+    };
+    let connection = Arc::new(Connection {
+        client: target.param(),
+        source: target.param(),
+        target,
+        get_policy,
+        http_wrap,
+        endpoints: Mutex::new(Vec::new()),
+    });
+    let policy = conn_wrap::EndpointPolicy(Arc::new(
+        move |address, workload, service_id, transport: &dyn Fn() -> _, request| {
+            let endpoint = Endpoint {
+                address,
+                service_id,
+                workload,
+            };
+            connection.call(endpoint, transport, request)
+        },
+    ));
+    let wrap: conn_wrap::Wrap = Arc::new(move |inner| {
+        conn_wrap::BoxHttp::new(WithEndpointPolicy {
+            inner,
+            policy: policy.clone(),
+        })
+    });
+    (wrap, opaque)
+}
+
+#[derive(PartialEq)]
+struct Endpoint {
+    address: SocketAddr,
+    /// Names the endpoint's transport service while that lives.
+    service_id: usize,
+    workload: Option<Arc<str>>,
+}
 
 /// What a connection's first request to an endpoint found there.
 enum Found {
@@ -31,214 +89,188 @@ enum Found {
     Unmeshed,
     /// The Pod's inbound policy, and the backend wrapped with its HTTP
     /// authorization (which reads the policy's current value per request).
-    Policy(AllowPolicy, http::conn_wrap::BoxHttp),
+    Policy(AllowPolicy, conn_wrap::BoxHttp),
 }
 
-struct Seen {
-    address: SocketAddr,
-    workload: Option<Arc<str>>,
-    endpoint: usize,
-    found: Found,
-}
-
-type Remembered = Arc<Mutex<Vec<Seen>>>;
-
-pub(super) fn wrappers(
+/// The source of a connection's requests, and what they found.
+struct Connection {
     target: DmeshTarget,
+    client: Remote<ClientAddr>,
+    source: tls::ConditionalServerTls,
     get_policy: DmeshGetPolicy,
     http_wrap: DmeshHttpWrap,
-) -> (http::conn_wrap::Wrap, http::conn_wrap::OpaqueAuthorization) {
-    let opaque_target = target.clone();
-    let opaque_policy = get_policy.clone();
-    let opaque: http::conn_wrap::OpaqueAuthorization = Arc::new(move || {
-        let target = opaque_target.clone();
-        let get_policy = opaque_policy.clone();
-        Box::pin(async move { authorize(&target, &get_policy, None).await.map(|_| ()) })
-    });
-    // The source of every request on this connection.
-    let client: Remote<ClientAddr> = target.param();
-    let source: tls::ConditionalServerTls = target.param();
-    let seen: Remembered = Arc::new(Mutex::new(Vec::new()));
-    let endpoint = http::conn_wrap::EndpointPolicy(Arc::new(
-        move |address, workload, id, transport: &dyn Fn() -> http::conn_wrap::BoxHttp, request| {
-            // An endpoint this connection already reached: the policy's current
-            // value decides, without looking it up again, and the backend wrapped
-            // with the policy is called in place, not cloned.
-            {
-                let mut seen = seen.lock().expect("endpoint policies");
-                let hit = seen
-                    .iter_mut()
-                    .find(|s| s.address == address && s.endpoint == id && s.workload == workload);
-                match hit.map(|s| &mut s.found) {
-                    Some(Found::Unmeshed) => return Err(request),
-                    Some(Found::Policy(policy, wrapped)) => {
-                        if !dmesh_connection_authorized(policy, client, &source) {
-                            let refused = refusal(&request, "dmesh selected Pod inbound policy denied");
-                            return Ok(Box::pin(futures::future::ready(Ok(refused))));
-                        }
-                        return Ok(match http::conn_wrap::call_now(wrapped, request) {
-                            Ok(response) => response,
-                            Err(request) => Box::pin(wrapped.clone().oneshot(request)),
-                        });
-                    }
-                    None => {}
+    /// Oldest first.
+    endpoints: Mutex<Vec<(Endpoint, Found)>>,
+}
+
+impl Connection {
+    /// Answers a request routed to `endpoint`, or hands it back when the
+    /// endpoint has no inbound role.
+    fn call(
+        self: &Arc<Self>,
+        endpoint: Endpoint,
+        transport: &dyn Fn() -> conn_wrap::BoxHttp,
+        request: Request,
+    ) -> Result<conn_wrap::HttpFuture, Request> {
+        // The policy's current value decides, without looking it up again, and
+        // the backend wrapped with the policy is called in place, not cloned.
+        let mut endpoints = self.endpoints.lock().expect("endpoint policies");
+        let found = endpoints.iter_mut().find(|(known, _)| *known == endpoint);
+        match found.map(|(_, found)| found) {
+            Some(Found::Unmeshed) => Err(request),
+            Some(Found::Policy(policy, _)) if !self.is_authorized(policy) => {
+                let refused = refusal(&request, POLICY_DENIED);
+                Ok(Box::pin(futures::future::ready(Ok(refused))))
+            }
+            Some(Found::Policy(_, backend)) => Ok(match conn_wrap::call_now(backend, request) {
+                Ok(response) => response,
+                Err(request) => Box::pin(backend.clone().oneshot(request)),
+            }),
+            None => {
+                let first = self.clone().call_first(endpoint, transport(), request);
+                Ok(Box::pin(first))
+            }
+        }
+    }
+
+    /// The first request to an endpoint looks its policy up.
+    async fn call_first(
+        self: Arc<Self>,
+        endpoint: Endpoint,
+        backend: conn_wrap::BoxHttp,
+        request: Request,
+    ) -> Result<Response, Error> {
+        let target = DmeshTarget {
+            orig_dst: OrigDstAddr(endpoint.address),
+            ..self.target.clone()
+        };
+        match inbound_role(&target, &self.get_policy, endpoint.workload.clone()).await {
+            DmeshInbound::Policy(policy) => {
+                let is_authorized = self.is_authorized(&policy);
+                let backend = (self.http_wrap)(&target, policy.clone())(backend);
+                self.remember(endpoint, Found::Policy(policy, backend.clone()));
+                if is_authorized {
+                    backend.oneshot(request).await
+                } else {
+                    Ok(refusal(&request, POLICY_DENIED))
                 }
             }
-            // The first request to this endpoint: look its policy up.
-            let target = DmeshTarget {
-                orig_dst: OrigDstAddr(address),
-                ..target.clone()
-            };
-            let get_policy = get_policy.clone();
-            let http_wrap = http_wrap.clone();
-            let seen = seen.clone();
-            let source = source.clone();
-            let inner = transport();
-            Ok(Box::pin(async move {
-                match lookup(&target, &get_policy, workload.clone()).await {
-                    DmeshInbound::Policy(policy) => {
-                        let wrapped = http_wrap(&target, policy.clone())(inner);
-                        let allowed = dmesh_connection_authorized(&policy, client, &source);
-                        remember(&seen, address, workload, id, Found::Policy(policy, wrapped.clone()));
-                        if allowed {
-                            wrapped.oneshot(request).await
-                        } else {
-                            Ok(refusal(&request, "dmesh selected Pod inbound policy denied"))
-                        }
-                    }
-                    DmeshInbound::Unmeshed => {
-                        remember(&seen, address, workload, id, Found::Unmeshed);
-                        inner.oneshot(request).await
-                    }
-                    // Not remembered: the next request asks again.
-                    DmeshInbound::Unknown => {
-                        Ok(refusal(&request, "dmesh selected destination Pod unknown"))
-                    }
-                }
-            }))
-        },
-    ));
-    let wrap: http::conn_wrap::Wrap = Arc::new(move |inner| {
-        http::conn_wrap::BoxHttp::new(WithEndpointPolicy {
-            inner,
-            endpoint: endpoint.clone(),
-        })
-    });
-    (wrap, opaque)
+            DmeshInbound::Unmeshed => {
+                self.remember(endpoint, Found::Unmeshed);
+                backend.oneshot(request).await
+            }
+            // Not remembered: the next request asks again.
+            DmeshInbound::Unknown => Ok(refusal(&request, POD_UNKNOWN)),
+        }
+    }
+
+    fn is_authorized(&self, policy: &AllowPolicy) -> bool {
+        dmesh_connection_authorized(policy, self.client, &self.source)
+    }
+
+    /// Replaces what was found through the endpoint's earlier transport service,
+    /// or by a concurrent first request.
+    fn remember(&self, endpoint: Endpoint, found: Found) {
+        let mut endpoints = self.endpoints.lock().expect("endpoint policies");
+        endpoints.retain(|(known, _)| {
+            known.address != endpoint.address || known.workload != endpoint.workload
+        });
+        if endpoints.len() >= ENDPOINTS_MAX {
+            endpoints.remove(0);
+        }
+        endpoints.push((endpoint, found));
+    }
 }
 
-/// The connection's HTTP service with its EndpointPolicy put on each request.
-/// It forwards readiness and calls in place: cloning the connection's service
-/// per request would empty its outbound route memo, so every request would
-/// rebuild its route (the HTTP server calls in place for the same reason).
+/// A connection's HTTP service, which puts the connection's EndpointPolicy on
+/// each request. It forwards readiness and calls in place: cloning the
+/// connection's service per request would empty its outbound route memo, so
+/// every request would rebuild its route (the HTTP server calls in place for the
+/// same reason).
 #[derive(Clone)]
 struct WithEndpointPolicy {
-    inner: http::conn_wrap::BoxHttp,
-    endpoint: http::conn_wrap::EndpointPolicy,
+    inner: conn_wrap::BoxHttp,
+    policy: conn_wrap::EndpointPolicy,
 }
 
-impl svc::Service<http::Request<http::BoxBody>> for WithEndpointPolicy {
-    type Response = http::Response<http::BoxBody>;
+impl svc::Service<Request> for WithEndpointPolicy {
+    type Response = Response;
     type Error = Error;
-    type Future = <http::conn_wrap::BoxHttp as svc::Service<http::Request<http::BoxBody>>>::Future;
+    type Future = <conn_wrap::BoxHttp as svc::Service<Request>>::Future;
 
-    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Error>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut request: http::Request<http::BoxBody>) -> Self::Future {
-        request.extensions_mut().insert(self.endpoint.clone());
+    fn call(&mut self, mut request: Request) -> Self::Future {
+        request.extensions_mut().insert(self.policy.clone());
         self.inner.call(request)
     }
 }
 
-fn remember(seen: &Remembered, address: SocketAddr, workload: Option<Arc<str>>, endpoint: usize, found: Found) {
-    let mut seen = seen.lock().expect("endpoint policies");
-    // The endpoint's earlier service (or a concurrent first request's finding) goes.
-    seen.retain(|s| !(s.address == address && s.workload == workload));
-    if seen.len() >= ENDPOINTS {
-        seen.remove(0);
-    }
-    seen.push(Seen {
-        address,
-        workload,
-        endpoint,
-        found,
-    });
-}
-
-/// The destination's inbound policy, once its first discovery update came
-/// (bounded, so a request never waits long).
-async fn lookup(
+/// The destination's inbound role, with its policy as the controller first
+/// answered it.
+async fn inbound_role(
     target: &DmeshTarget,
     get_policy: &DmeshGetPolicy,
     workload: Option<Arc<str>>,
 ) -> DmeshInbound {
-    match get_policy(target.param(), workload.map(Into::into)).await {
-        DmeshInbound::Policy(mut policy) => {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(500), policy.changed()).await;
-            DmeshInbound::Policy(policy)
-        }
-        other => other,
+    let mut inbound = get_policy(target.param(), workload.map(Into::into)).await;
+    if let DmeshInbound::Policy(policy) = &mut inbound {
+        let _ = tokio::time::timeout(DISCOVERY_TIMEOUT, policy.changed()).await;
     }
+    inbound
 }
 
-/// Connection authorization for opaque (non-HTTP) traffic.
-async fn authorize(
-    target: &DmeshTarget,
-    get_policy: &DmeshGetPolicy,
-    workload: Option<Arc<str>>,
-) -> Result<Option<AllowPolicy>, Error> {
-    match lookup(target, get_policy, workload).await {
-        DmeshInbound::Policy(policy) => {
-            if !dmesh_connection_authorized(&policy, target.param(), &target.param()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "dmesh selected Pod inbound policy denied",
-                )
-                .into());
-            }
-            Ok(Some(policy))
+/// Authorizes a connection that is not HTTP by its original destination.
+async fn authorize_opaque(target: DmeshTarget, get_policy: DmeshGetPolicy) -> Result<(), Error> {
+    let refused = match inbound_role(&target, &get_policy, None).await {
+        DmeshInbound::Unmeshed => return Ok(()),
+        DmeshInbound::Policy(policy)
+            if dmesh_connection_authorized(&policy, target.param(), &target.param()) =>
+        {
+            return Ok(())
         }
-        DmeshInbound::Unmeshed => Ok(None),
-        DmeshInbound::Unknown => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "dmesh selected destination Pod unknown",
-        )
-        .into()),
-    }
+        DmeshInbound::Policy(_) => POLICY_DENIED,
+        DmeshInbound::Unknown => POD_UNKNOWN,
+    };
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, refused).into())
 }
 
 /// What a sidecar's inbound server answers an unauthorized request with: 403,
 /// or on a gRPC request gRPC status 7 (PERMISSION_DENIED), which clients do not
 /// retry.
-fn refusal(request: &http::Request<http::BoxBody>, message: &'static str) -> http::Response<http::BoxBody> {
-    tracing::info!(message, "Request refused by the selected Pod's inbound policy");
-    let grpc = request
+fn refusal(request: &Request, message: &'static str) -> Response {
+    tracing::info!(
+        message,
+        "Request refused by the selected Pod's inbound policy"
+    );
+    let is_grpc = request
         .headers()
         .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/grpc"));
-    let rsp = http::Response::builder().version(request.version());
-    let rsp = if grpc {
-        rsp.status(http::StatusCode::OK)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    let response = http::Response::builder().version(request.version());
+    let response = if is_grpc {
+        response
+            .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header("grpc-status", "7")
             .header("grpc-message", message)
     } else {
-        rsp.status(http::StatusCode::FORBIDDEN)
+        response
+            .status(http::StatusCode::FORBIDDEN)
             .header(http::header::CONTENT_LENGTH, "0")
     };
-    rsp.body(http::BoxBody::default()).expect("refusal response")
+    response
+        .body(http::BoxBody::default())
+        .expect("refusal response")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use linkerd_app_core::transport::{ClientAddr, Remote};
     use linkerd_app_inbound::policy::{defaults, ServerPolicy};
-    use std::{net::SocketAddr, sync::Mutex, time::Duration};
 
     fn target(client: &str) -> DmeshTarget {
         DmeshTarget {
@@ -319,7 +351,14 @@ mod tests {
                         .extensions_mut()
                         .remove::<http::conn_wrap::EndpointPolicy>()
                         .unwrap();
-                    through(hook, endpoint, Some(workload.clone()), endpoint.port() as usize, backend.clone(), request)
+                    through(
+                        hook,
+                        endpoint,
+                        Some(workload.clone()),
+                        endpoint.port() as usize,
+                        backend.clone(),
+                        request,
+                    )
                 },
             ));
             let response = wrap(routed)
@@ -357,7 +396,14 @@ mod tests {
                     .extensions_mut()
                     .remove::<http::conn_wrap::EndpointPolicy>()
                     .unwrap();
-                through(hook, "10.2.0.1:8080".parse().unwrap(), None, 1, backend.clone(), request)
+                through(
+                    hook,
+                    "10.2.0.1:8080".parse().unwrap(),
+                    None,
+                    1,
+                    backend.clone(),
+                    request,
+                )
             },
         ));
         for source in ["10.1.0.1:1234", "10.1.0.2:5678"] {
@@ -412,7 +458,8 @@ mod tests {
         let count = lookups.clone();
         let get_policy: DmeshGetPolicy = Arc::new(move |dst, _| {
             *count.lock().unwrap() += 1;
-            let (policy, tx) = AllowPolicy::for_test(dst, defaults::all_unauthenticated(Duration::ZERO));
+            let (policy, tx) =
+                AllowPolicy::for_test(dst, defaults::all_unauthenticated(Duration::ZERO));
             std::mem::forget(tx); // discovery stays up: the first update is the current value
             Box::pin(async move { DmeshInbound::Policy(policy) })
         });
@@ -432,7 +479,11 @@ mod tests {
             assert_eq!(response.status(), http::StatusCode::OK);
         }
         assert_eq!(*backend_calls.lock().unwrap(), 5);
-        assert_eq!(*lookups.lock().unwrap(), 2, "once per transport service of the endpoint");
+        assert_eq!(
+            *lookups.lock().unwrap(),
+            2,
+            "once per transport service of the endpoint"
+        );
     }
 
     #[tokio::test]
@@ -464,11 +515,19 @@ mod tests {
         // The destination's policy changes to deny: the next request on the
         // same connection and endpoint is refused without a new lookup.
         tx.send(ServerPolicy::invalid(Duration::ZERO)).unwrap();
-        assert_eq!(send(false).await.unwrap().status(), http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            send(false).await.unwrap().status(),
+            http::StatusCode::FORBIDDEN
+        );
         let refused = send(true).await.unwrap();
         assert_eq!(refused.status(), http::StatusCode::OK);
-        assert_eq!(refused.headers()["grpc-status"], "7", "PERMISSION_DENIED, not retried");
-        tx.send(defaults::all_unauthenticated(Duration::ZERO)).unwrap();
+        assert_eq!(
+            refused.headers()["grpc-status"],
+            "7",
+            "PERMISSION_DENIED, not retried"
+        );
+        tx.send(defaults::all_unauthenticated(Duration::ZERO))
+            .unwrap();
         assert_eq!(send(false).await.unwrap().status(), http::StatusCode::OK);
     }
 }

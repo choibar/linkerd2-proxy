@@ -62,6 +62,8 @@ struct Channel {
     sender: Sender,
 }
 
+const REQUEST_PERIOD: Duration = Duration::from_millis(10);
+
 #[derive(Default)]
 struct Group {
     channels: Vec<Channel>,
@@ -99,7 +101,10 @@ where
     let io = TokioIo::new(io);
 
     let sender = match proto {
-        BackendProto::H2 => match http2::Builder::new(TokioExecutor::new()).handshake(io).await {
+        BackendProto::H2 => match http2::Builder::new(TokioExecutor::new())
+            .handshake(io)
+            .await
+        {
             Ok((tx, conn)) => {
                 spawn_conn(key, id, conn);
                 Sender::H2(tx)
@@ -167,9 +172,8 @@ fn pick(key: &SocketAddr) -> Option<Sender> {
     Some(group.channels[idx].sender.clone())
 }
 
-/// Wait up to `wait` for a channel serving `key`. Backend bridges may connect
-/// after the client does, so a request that arrives first waits rather than
-/// failing outright.
+/// Wait up to `wait` for a channel serving `key`. A host server opens one only
+/// when asked; a request may be lost, so it is repeated.
 pub async fn acquire(key: SocketAddr, wait: Duration) -> Option<Sender> {
     if let Some(sender) = pick(&key) {
         return Some(sender);
@@ -183,9 +187,9 @@ pub async fn acquire(key: SocketAddr, wait: Duration) -> Option<Sender> {
             return Some(sender);
         }
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        if tokio::time::timeout(remaining, ready).await.is_err() {
-            return None;
-        }
+        let worker = dmesh_doca::backend::current_worker();
+        dmesh_doca::backend::request_connection(worker, key);
+        let _ = tokio::time::timeout(remaining.min(REQUEST_PERIOD), ready).await;
     }
 }
 

@@ -67,16 +67,6 @@ H2LOAD_ARGS='-c1 -n1 http://localhost:4140/' \
 scripts/run-local-outbound-h2load.sh
 ```
 
-Expected proxy log line:
-
-```text
-DOCA compile=... runtime=... devices=... first_device=... dma=... aes_gcm=... sha=... dpa=...
-```
-
-The DOCA probe currently initializes the DOCA runtime, opens the first detected
-DOCA device, and probes DMA, AES-GCM, SHA, and DPA context creation. It does not
-yet submit real DMA, crypto, or DPA work.
-
 ## Logs
 
 The script writes logs under:

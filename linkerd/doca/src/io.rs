@@ -1,388 +1,178 @@
-//! `DmeshIo`: an `AsyncRead + AsyncWrite` endpoint backed by DMesh DMA
-//! buffers instead of a TCP socket.
+//! [`DmeshIo`]: a connection's `AsyncRead + AsyncWrite` over DMA memory, which
+//! the outbound stack uses as it would a TCP socket.
 //!
-//! Received bytes are read **zero-copy** directly out of the per-connection DMA
-//! staging buffer: the driver pushes `(pos, len)` segments (offsets into the
-//! mapped staging region) via [`DmeshIoHandle::push_segment`], and
-//! [`DmeshIo::poll_read`] copies straight from `staging_base + pos` into the
-//! caller's `ReadBuf` (the single copy every `AsyncRead` performs; no extra
-//! intermediate buffer on the DPU).
-//!
-//! Written bytes are likewise **staged in place**: `poll_write` copies the
-//! stack's bytes once, directly into the connection's mapped `tx_staging`
-//! region at a write cursor, and the driver publishes the accumulated
-//! `[publish, write)` range as DMA descriptors ([`DmeshIoHandle::take_staged`]
-//! / [`advance_publish`]). This replaces the old three-copy pipeline
-//! (stack -> tx Vec -> take Vec -> memcpy into staging) with a single copy and
-//! no per-tick heap allocation. Small writes (h2 frame headers etc.) coalesce
-//! in staging and are published in batches, so descriptor efficiency matches
-//! the old Vec-batching path.
-//!
-//! Because linkerd stacks are generic over `I: AsyncRead + AsyncWrite + Peek +
-//! PeerAddr`, implementing those traits here is what lets a DMA-backed
-//! connection flow through the real outbound stack (detect / discovery / LB /
-//! mTLS) unchanged.
+//! The driver holds the other end, a [`DmeshIoHandle`]. Received bytes stay where
+//! the DMA put them: the driver hands over segments of the receive staging, and
+//! `poll_read` copies from there into the caller's buffer. Written bytes are
+//! copied once, into the transmit memory, which the driver publishes from there.
+//! Writes between two passes of the driver go out together.
 
-use std::collections::VecDeque;
-use std::fmt;
-use std::io;
-use std::net::SocketAddr;
-use std::pin::Pin;
-
-/// Receive-side cache warming + first-touch latency probe, both env-gated for
-/// A/B measurement. DMA writes into the staging region are IO-coherent but do
-/// NOT allocate into the A78 caches (no DDIO analogue on the DPU side), so the
-/// reader's first touch of a segment is a DRAM-latency miss. `push_segment`
-/// runs at completion time, well before the woken reader task actually copies
-/// the bytes — a prefetch issued here has microseconds to land.
-mod seg_cache {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::sync::OnceLock;
-
-    /// `DMESH_PREFETCH=1`: warm segments into L2/LLC at completion time.
-    pub(super) fn prefetch_on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DMESH_PREFETCH").is_some())
-    }
-
-    fn probe_on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DMESH_TOUCH_PROBE").is_some())
-    }
-
-    /// PLDL2KEEP, not L1: the reading task may be scheduled on another core,
-    /// so stop at the cluster-shared level instead of polluting this core's
-    /// L1. Capped at 2KB — once the head lines hit, the hardware streamer
-    /// follows the rest of a sequential copy.
-    #[inline]
-    pub(super) fn prefetch(base: *const u8, len: usize) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let lines = (len.min(2048) + 63) / 64;
-            for i in 0..lines {
-                unsafe {
-                    core::arch::asm!(
-                        "prfm pldl2keep, [{0}]",
-                        in(reg) base.add(i * 64),
-                        options(nostack, preserves_flags, readonly)
-                    );
-                }
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = (base, len);
-    }
-
-    /// `DMESH_EVICT=1`: after the reader fully consumes a segment, clean+
-    /// invalidate its lines (`dc civac`). As an optimization this is expected
-    /// to be null-or-harmful; its purpose is to SIMULATE the many-connection
-    /// regime where staging buffers exceed the LLC and lines are capacity-
-    /// evicted between ring wraps — so the next DMA write's cache behavior
-    /// (and the value of `DMESH_PREFETCH` under cold data) can be measured
-    /// with a single connection. Calibrated on this SoC: post-civac first
-    /// touch ~200ns vs ~21ns warm (harness floor).
-    pub(super) fn evict_on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DMESH_EVICT").is_some())
-    }
-
-    #[inline]
-    pub(super) fn evict(base: *const u8, len: usize) {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let lines = (len + 63) / 64;
-            for i in 0..lines {
-                core::arch::asm!(
-                    "dc civac, {0}",
-                    in(reg) base.add(i * 64),
-                    options(nostack, preserves_flags)
-                );
-            }
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = (base, len);
-    }
-
-    /// `DMESH_TOUCH_PROBE=1`: sample the latency of the very first load of a
-    /// freshly completed segment (every 64th segment), to establish whether
-    /// DMA'd data is actually cache-cold. Reported as a running mean so cold
-    /// (~DRAM, >100ns) vs warm (~cache, <40ns) is unambiguous. NOTE: the
-    /// isb/dsb/mrs bracket itself costs ~21ns on this SoC — a warm line reads
-    /// as ~21-26ns (overhead-limited), a cold one as ~200ns+.
-    #[inline]
-    pub(super) fn probe(base: *const u8) {
-        if !probe_on() {
-            return;
-        }
-        static N: AtomicU64 = AtomicU64::new(0);
-        #[cfg(target_arch = "aarch64")]
-        static TICKS: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Relaxed);
-        if n % 64 != 0 {
-            return;
-        }
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let t0: u64;
-            let t1: u64;
-            let freq: u64;
-            // isb orders the counter read against surrounding instructions;
-            // dsb sy after the load waits for the memory access itself, so
-            // t1-t0 brackets the load's completion.
-            core::arch::asm!("isb", "mrs {0}, cntvct_el0", out(reg) t0, options(nostack));
-            core::ptr::read_volatile(base as *const u64);
-            core::arch::asm!("dsb sy", "mrs {0}, cntvct_el0", out(reg) t1, options(nostack));
-            core::arch::asm!("mrs {0}, cntfrq_el0", out(reg) freq, options(nostack));
-            let total = TICKS.fetch_add(t1.wrapping_sub(t0), Relaxed) + t1.wrapping_sub(t0);
-            let samples = n / 64 + 1;
-            if samples % 2048 == 0 {
-                let ns = total as f64 / samples as f64 * 1e9 / freq as f64;
-                eprintln!("[dmesh-touch] first-touch mean {ns:.0} ns over {samples} samples");
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = base;
-    }
-}
-/// Queueing-delay probe, `DMESH_QDELAY=1`. RX: a segment delivered by the
-/// driver waits until the stack's first read of it (the connection task's
-/// run-queue wait). TX: the first unpublished byte the stack staged waits until
-/// the driver has published the whole run. One process-wide monotonic clock;
-/// histograms live under the connection mutex, so recording adds no
-/// synchronization. The driver drains them once per second.
-pub mod qdelay {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    pub fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("DMESH_QDELAY").is_some())
-    }
-
-    /// Nanoseconds since the first call; never 0, so 0 can mean "unset".
-    pub(crate) fn now_ns() -> u64 {
-        static BASE: OnceLock<Instant> = OnceLock::new();
-        BASE.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
-    }
-
-    /// Log-linear buckets: 16 per power of two (~6% resolution), up to ~33 s.
-    const SUB: u64 = 16;
-    const BUCKETS: usize = 512;
-
-    pub struct Hist {
-        counts: Vec<u32>,
-        pub n: u64,
-        pub sum_ns: u64,
-        pub max_ns: u64,
-    }
-
-    impl Default for Hist {
-        fn default() -> Self {
-            Self {
-                counts: vec![0; BUCKETS],
-                n: 0,
-                sum_ns: 0,
-                max_ns: 0,
-            }
-        }
-    }
-
-    fn index(v: u64) -> usize {
-        if v < SUB {
-            return v as usize;
-        }
-        let shift = 63 - v.leading_zeros() as u64 - 4;
-        (((shift + 1) * SUB + ((v >> shift) & (SUB - 1))) as usize).min(BUCKETS - 1)
-    }
-
-    fn lower(i: usize) -> u64 {
-        if i < SUB as usize {
-            return i as u64;
-        }
-        (SUB + i as u64 % SUB) << (i as u64 / SUB - 1)
-    }
-
-    impl Hist {
-        pub(crate) fn record(&mut self, ns: u64) {
-            let c = &mut self.counts[index(ns)];
-            *c = c.saturating_add(1);
-            self.n += 1;
-            self.sum_ns += ns;
-            self.max_ns = self.max_ns.max(ns);
-        }
-
-        /// Lower bound of the bucket holding the q-quantile.
-        pub fn quantile_ns(&self, q: f64) -> u64 {
-            let target = ((q * self.n as f64).ceil() as u64).max(1);
-            let mut seen = 0;
-            for (i, &c) in self.counts.iter().enumerate() {
-                seen += c as u64;
-                if seen >= target {
-                    return lower(i);
-                }
-            }
-            self.max_ns
-        }
-
-        /// Non-empty buckets as `index:count,...`, for offline merging.
-        pub fn encode(&self) -> String {
-            let mut s = String::new();
-            for (i, &c) in self.counts.iter().enumerate().filter(|(_, &c)| c != 0) {
-                if !s.is_empty() {
-                    s.push(',');
-                }
-                s.push_str(&format!("{i}:{c}"));
-            }
-            s
-        }
-    }
-
-    #[derive(Default)]
-    pub struct Probe {
-        pub rx: Hist,
-        pub tx: Hist,
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn buckets_bound_their_values() {
-        for v in [0, 1, 15, 16, 17, 31, 32, 33, 1000, 123_456, 9_999_999_999] {
-            let i = index(v);
-            assert!(lower(i) <= v, "{v}");
-            assert!(i + 1 == BUCKETS || lower(i + 1) > v, "{v}");
-        }
-    }
-}
-
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::{
+    collections::VecDeque,
+    fmt, io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+};
 
 use linkerd_io::{Peek, PeerAddr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[derive(Default)]
+use crate::qdelay;
+
+/// How many empty chunks a connection to another node holds for its next writes.
+const TX_CHUNKS: usize = 8;
+
+/// Registered memory for one frame to another node.
 struct TxChunk {
     token: u32,
     base: usize,
     capacity: usize,
     written: usize,
+    /// The driver built the frame's header: nothing may be appended.
     sealed: bool,
 }
 
-#[derive(Default)]
+/// Where written bytes wait for the driver.
+enum TxMemory {
+    /// None yet: writers wait.
+    Pending,
+    /// A ring. Byte `n` of the stream lies at `n % len`.
+    Ring { base: usize, len: usize },
+    /// Chunks of the worker's peer arena, one frame each.
+    Chunks(VecDeque<TxChunk>),
+}
+
 struct Inner {
-    /// Owned received bytes (copy path; used by tests and any non-DMA push).
-    rx: Vec<u8>,
-
-    /// Zero-copy staging: base address (as usize for Send) + length of the
-    /// mapped DMA staging region, and a FIFO of completed `(pos, len)`
-    /// segments within it. Read directly by `poll_read`.
-    staging_base: usize,
-    staging_len: usize,
-    segs: VecDeque<(u32, u32)>,
-    /// End offset of the last fully consumed DPU RX staging segment.
-    dpu_rx_consumed_pos: u32,
-    /// A segment was fully consumed since the last get_dpu_rx_consumed_pos call.
-    dpu_rx_consumed_pos_changed: bool,
-    seg_read_off: usize, // partial-consume cursor into segs.front()
-    /// `qdelay`: delivery time of each segment not yet first read; its front
-    /// is the first segment the reader has not started.
-    seg_ts: VecDeque<u64>,
-    /// `qdelay`: when the oldest unpublished TX byte was staged (0 = none).
-    tx_run_start: u64,
-    qdelay: Option<Box<qdelay::Probe>>,
-
-    /// Peer half closed: reads drain rx/segs then return EOF.
+    /// The receive staging, and its unread segments as (offset, length).
+    rx_base: usize,
+    rx_len: usize,
+    rx_segments: VecDeque<(u32, u32)>,
+    /// How much of the first segment was read.
+    rx_read: usize,
+    /// The end of the last segment read to its end, until the driver takes it.
+    rx_consumed: Option<u32>,
     rx_closed: bool,
     rx_waker: Option<Waker>,
 
-    /// TX staging (write-side zero-copy): the connection's mapped tx_staging
-    /// region. The stack writes at `tx_write`, the driver publishes
-    /// `[tx_publish, tx_write)` as DMA work. Cursors are cumulative (u64), the
-    /// physical offset is `cursor % tx_len`. Both unpublished and in-flight
-    /// bytes remain owned until DMA completion advances `tx_completed`.
-    tx_base: usize,
-    tx_len: usize,
-    tx_write: u64,
-    tx_publish: u64,
+    /// Stream positions: written >= published >= completed. The bytes between
+    /// completed and written still belong to the transmit memory.
+    tx: TxMemory,
+    tx_written: u64,
+    tx_published: u64,
     tx_completed: u64,
-    /// Peer TX writes straight into registered arena chunks. Each chunk is
-    /// sealed as one frame before publication; its prefix is wire headroom.
-    /// Host DMA endpoints keep using the contiguous staging fields above.
-    tx_chunks: Option<VecDeque<TxChunk>>,
-    tx_chunk_request: bool,
-    /// Connection torn down: the staging pointer is no longer valid.
-    tx_dead: bool,
-
-    /// Local half shut down: further writes fail.
+    tx_chunk_wanted: bool,
     tx_closed: bool,
-    /// The driver took the end of stream (see `take_fin`).
-    fin_taken: bool,
     tx_waker: Option<Waker>,
+    /// The driver took the end of stream.
+    fin_taken: bool,
 
-    /// Driver-side waker: TX, shutdown, and consumed RX credit all need progress.
+    /// The memory of both directions is gone.
+    detached: bool,
     driver_waker: Option<Waker>,
+
+    /// With `qdelay`: when each segment not yet read was delivered, and when the
+    /// oldest unpublished byte was written.
+    delays: Option<Box<qdelay::Delays>>,
+    rx_delivered_ns: VecDeque<u64>,
+    tx_written_ns: Option<u64>,
+}
+
+fn wake(waker: &mut Option<Waker>) {
+    if let Some(waker) = waker.take() {
+        waker.wake();
+    }
 }
 
 impl Inner {
-    fn wake_reader(&mut self) {
-        if let Some(w) = self.rx_waker.take() {
-            w.wake();
+    fn delays(&mut self) -> &mut qdelay::Delays {
+        self.delays.get_or_insert_with(Default::default)
+    }
+
+    fn fin_ready(&self) -> bool {
+        self.tx_closed && !self.fin_taken && self.tx_completed == self.tx_written
+    }
+
+    /// Copies what fits of `data` into the transmit memory.
+    fn write(&mut self, data: &[u8]) -> usize {
+        match &mut self.tx {
+            TxMemory::Pending => 0,
+            TxMemory::Ring { base, len } => {
+                let room = *len - (self.tx_written - self.tx_completed) as usize;
+                let count = data.len().min(room);
+                let offset = (self.tx_written % *len as u64) as usize;
+                let (head, tail) = data[..count].split_at(count.min(*len - offset));
+                let base = *base as *mut u8;
+                // SAFETY: the ring stays mapped until `detach`, which takes this
+                // lock, and no copy reads its bytes from `written` up to
+                // `completed + len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(head.as_ptr(), base.add(offset), head.len());
+                    std::ptr::copy_nonoverlapping(tail.as_ptr(), base, tail.len());
+                }
+                count
+            }
+            TxMemory::Chunks(chunks) => {
+                let mut open = chunks.iter_mut();
+                let Some(chunk) = open.find(|c| !c.sealed && c.written < c.capacity) else {
+                    self.tx_chunk_wanted = true;
+                    wake(&mut self.driver_waker);
+                    return 0;
+                };
+                let count = data.len().min(chunk.capacity - chunk.written);
+                // SAFETY: the chunk is this connection's until it is published or
+                // detached, both under this lock.
+                unsafe {
+                    let end = (chunk.base as *mut u8).add(chunk.written);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), end, count);
+                }
+                chunk.written += count;
+                count
+            }
         }
-    }
-    fn wake_writer(&mut self) {
-        if let Some(w) = self.tx_waker.take() {
-            w.wake();
-        }
-    }
-    fn wake_driver(&mut self) {
-        if let Some(w) = self.driver_waker.take() {
-            w.wake();
-        }
-    }
-    fn rx_has_data(&self) -> bool {
-        !self.rx.is_empty() || !self.segs.is_empty()
-    }
-    fn tx_unpublished(&self) -> u64 {
-        self.tx_write - self.tx_publish
-    }
-    fn probe(&mut self) -> &mut qdelay::Probe {
-        self.qdelay.get_or_insert_with(Default::default)
     }
 }
 
-/// Stack-facing endpoint (the `TcpStream` analogue).
+/// The connection's end.
 pub struct DmeshIo {
     inner: Arc<Mutex<Inner>>,
     peer: SocketAddr,
 }
 
-/// Driver-facing endpoint bridging the DMA staging buffers to the stack.
+/// The driver's end.
 pub struct DmeshIoHandle {
     inner: Arc<Mutex<Inner>>,
 }
 
-// SAFETY: staging addresses and peer arena chunk pointers are owned by C.
-// `clear_tx_staging` excludes writers and removes chunk pointers before C
-// releases writable leases. Submitted chunks have independent NIC holds.
-// Access is serialized by the Mutex, with one logical reader and writer.
-unsafe impl Send for DmeshIo {}
-unsafe impl Sync for DmeshIo {}
-unsafe impl Send for DmeshIoHandle {}
-unsafe impl Sync for DmeshIoHandle {}
-
-/// Create a connected pair. The driver keeps the handle, the stack gets the IO.
-/// `peer` is the flow's source address, reported via `PeerAddr`.
+/// `peer` is the flow's source, which the connection reports as its peer.
 pub fn dmesh_io_pair(peer: SocketAddr) -> (DmeshIo, DmeshIoHandle) {
-    let inner = Arc::new(Mutex::new(Inner::default()));
-    (
-        DmeshIo {
-            inner: inner.clone(),
-            peer,
-        },
-        DmeshIoHandle { inner },
-    )
+    let inner = Arc::new(Mutex::new(Inner {
+        rx_base: 0,
+        rx_len: 0,
+        rx_segments: VecDeque::new(),
+        rx_read: 0,
+        rx_consumed: None,
+        rx_closed: false,
+        rx_waker: None,
+        tx: TxMemory::Pending,
+        tx_written: 0,
+        tx_published: 0,
+        tx_completed: 0,
+        tx_chunk_wanted: false,
+        tx_closed: false,
+        tx_waker: None,
+        fin_taken: false,
+        detached: false,
+        driver_waker: None,
+        delays: None,
+        rx_delivered_ns: VecDeque::new(),
+        tx_written_ns: None,
+    }));
+    let handle = DmeshIoHandle {
+        inner: inner.clone(),
+    };
+    (DmeshIo { inner, peer }, handle)
 }
 
 impl fmt::Debug for DmeshIo {
@@ -401,55 +191,36 @@ impl AsyncRead for DmeshIo {
             return Poll::Ready(Ok(()));
         }
         let mut inner = self.inner.lock().unwrap();
-
-        // Owned bytes first (copy path).
-        if !inner.rx.is_empty() {
-            let n = buf.remaining().min(inner.rx.len());
-            buf.put_slice(&inner.rx[..n]);
-            inner.rx.drain(..n);
-            return Poll::Ready(Ok(()));
-        }
-
-        // Zero-copy staging segment.
-        if let Some(&(pos, len)) = inner.segs.front() {
-            let seg_len = len as usize;
-            let off = inner.seg_read_off;
-            if off == 0 {
-                if let Some(t) = inner.seg_ts.pop_front() {
-                    let waited = qdelay::now_ns().saturating_sub(t);
-                    inner.probe().rx.record(waited);
-                }
+        let Some(&(offset, len)) = inner.rx_segments.front() else {
+            if inner.rx_closed {
+                return Poll::Ready(Ok(())); // end of stream
             }
-            let avail = seg_len - off;
-            let n = buf.remaining().min(avail);
-            let base = inner.staging_base as *const u8;
-            debug_assert!(pos as usize + off + n <= inner.staging_len);
-            // SAFETY: [pos, pos+len) is a completed DMA segment inside the
-            // staging region [base, base+staging_len) reported by the C side;
-            // the region lives for the connection's lifetime and is only read.
-            let src = unsafe { std::slice::from_raw_parts(base.add(pos as usize + off), n) };
-            buf.put_slice(src);
-            inner.seg_read_off += n;
-            if inner.seg_read_off >= seg_len {
-                inner.segs.pop_front();
-                inner.seg_read_off = 0;
-                // Segment fully consumed: the DPA may reuse staging up to here.
-                inner.dpu_rx_consumed_pos = pos + len;
-                inner.dpu_rx_consumed_pos_changed = true;
-                inner.wake_driver();
-                if seg_cache::evict_on() {
-                    // SAFETY: same completed-segment invariant as the copy above.
-                    seg_cache::evict(unsafe { base.add(pos as usize) }, seg_len);
-                }
+            inner.rx_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        if inner.rx_read == 0 {
+            if let Some(delivered) = inner.rx_delivered_ns.pop_front() {
+                let waited = qdelay::now_ns().saturating_sub(delivered);
+                inner.delays().rx.record(waited);
             }
-            return Poll::Ready(Ok(()));
         }
-
-        if inner.rx_closed {
-            return Poll::Ready(Ok(())); // EOF
+        let start = offset as usize + inner.rx_read;
+        let count = buf.remaining().min(len as usize - inner.rx_read);
+        debug_assert!(start + count <= inner.rx_len);
+        // SAFETY: the segment lies in the staging, which stays mapped until
+        // `detach`, which takes this lock; the DMA does not write a segment again
+        // before `rx_consumed` passed it.
+        buf.put_slice(unsafe {
+            std::slice::from_raw_parts((inner.rx_base as *const u8).add(start), count)
+        });
+        inner.rx_read += count;
+        if inner.rx_read == len as usize {
+            inner.rx_segments.pop_front();
+            inner.rx_read = 0;
+            inner.rx_consumed = Some(offset + len);
+            wake(&mut inner.driver_waker);
         }
-        inner.rx_waker = Some(cx.waker().clone());
-        Poll::Pending
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -460,98 +231,53 @@ impl AsyncWrite for DmeshIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.tx_closed || inner.tx_dead {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "dmesh connection is shut down",
-            )));
+        if inner.tx_closed || inner.detached {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(chunks) = inner.tx_chunks.as_mut() {
-            let Some(chunk) = chunks
-                .iter_mut()
-                .find(|c| !c.sealed && c.written < c.capacity)
-            else {
-                inner.tx_waker = Some(cx.waker().clone());
-                inner.tx_chunk_request = true;
-                inner.wake_driver();
-                return Poll::Pending;
-            };
-            let n = data.len().min(chunk.capacity - chunk.written);
-            // SAFETY: C owns this exclusive writable chunk until publication or
-            // reader detach. The mutex excludes sealing/clearing its pointer.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    (chunk.base as *mut u8).add(chunk.written),
-                    n,
-                );
-            }
-            chunk.written += n;
-            inner.tx_write += n as u64;
-            if qdelay::on() && inner.tx_run_start == 0 {
-                inner.tx_run_start = qdelay::now_ns();
-            }
-            inner.wake_driver();
-            return Poll::Ready(Ok(n));
-        }
-        // The tx staging region appears once the reverse path is set up; until
-        // then writers wait (for client channels that is the same driver tick
-        // that made the connection ready).
-        if inner.tx_len == 0 {
+        let count = inner.write(data);
+        if count == 0 {
             inner.tx_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
-
-        let room = inner.tx_len as u64 - (inner.tx_write - inner.tx_completed);
-        if room == 0 {
-            inner.tx_waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        inner.tx_written += count as u64;
+        if qdelay::on() && inner.tx_written_ns.is_none() {
+            inner.tx_written_ns = Some(qdelay::now_ns());
         }
-
-        let n = (data.len() as u64).min(room) as usize;
-        let off = (inner.tx_write % inner.tx_len as u64) as usize;
-        let contiguous = inner.tx_len - off;
-        let first = n.min(contiguous);
-        let base = inner.tx_base as *mut u8;
-        // SAFETY: [off, off+first) and (on wrap) [0, n-first) lie inside the
-        // mapped tx_staging region of `tx_len` bytes; the room check above
-        // guarantees these bytes are neither unpublished nor in-flight, and
-        // the mutex serializes all access. The region stays alive until
-        // `clear_tx_staging` sets `tx_dead` (checked above under this lock).
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(off), first);
-            if first < n {
-                std::ptr::copy_nonoverlapping(data.as_ptr().add(first), base, n - first);
-            }
-        }
-        if qdelay::on() && inner.tx_run_start == 0 {
-            inner.tx_run_start = qdelay::now_ns();
-        }
-        inner.tx_write += n as u64;
-        inner.wake_driver();
-        Poll::Ready(Ok(n))
+        wake(&mut inner.driver_waker);
+        Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.close_tx();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl DmeshIo {
+    fn close_tx(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.tx_closed = true;
-        inner.wake_driver();
-        Poll::Ready(Ok(()))
+        wake(&mut inner.driver_waker);
+    }
+}
+
+impl Drop for DmeshIo {
+    fn drop(&mut self) {
+        self.close_tx();
     }
 }
 
 #[async_trait::async_trait]
 impl Peek for DmeshIo {
-    /// The DMA endpoint is not peekable; return 0 so protocol detection falls
-    /// back to `read_buf` + `PrefixedIo` replay (see linkerd-tls / http-detect).
-    async fn peek(&self, _buf: &mut [u8]) -> io::Result<usize> {
+    /// There is no peeking; with 0 bytes, protocol detection reads and replays.
+    async fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
         Ok(0)
     }
 }
@@ -562,261 +288,185 @@ impl PeerAddr for DmeshIo {
     }
 }
 
-impl Drop for DmeshIo {
-    fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.tx_closed = true;
-        inner.wake_driver();
-    }
-}
-
 impl DmeshIoHandle {
-    /// Select peer arena TX before exposing this IO to the H2 stack.
-    pub(crate) fn enable_tx_chunks(&self) {
-        self.inner.lock().unwrap().tx_chunks = Some(VecDeque::new());
+    /// Where the segments lie. Comes before the first of them.
+    pub(crate) fn set_rx_staging(&self, base: usize, len: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.rx_base = base;
+        inner.rx_len = len;
     }
 
-    /// Prefetch a bounded number of writable chunks per connection. C also
-    /// enforces its stream byte budget and the shared worker arena limit.
+    /// Writes go into this ring.
+    pub(crate) fn set_tx_staging(&self, base: usize, len: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tx = TxMemory::Ring { base, len };
+        wake(&mut inner.tx_waker);
+    }
+
+    /// Writes go into chunks from `add_tx_chunk`.
+    pub(crate) fn use_tx_chunks(&self) {
+        self.inner.lock().unwrap().tx = TxMemory::Chunks(VecDeque::new());
+    }
+
     pub(crate) fn wants_tx_chunk(&self) -> bool {
         let inner = self.inner.lock().unwrap();
-        !inner.tx_dead
-            && !inner.tx_closed
-            && inner
-                .tx_chunks
-                .as_ref()
-                .is_some_and(|chunks| chunks.len() < 8)
+        !inner.tx_closed
+            && matches!(&inner.tx, TxMemory::Chunks(chunks) if chunks.len() < TX_CHUNKS)
     }
 
     pub(crate) fn add_tx_chunk(&self, token: u32, base: usize, capacity: usize) {
         let mut inner = self.inner.lock().unwrap();
-        // A concurrent stack drop may have closed IO after C acquired the chunk.
-        // C still owns it and reclaims it during the checked detach.
-        if inner.tx_dead || inner.tx_closed {
+        // The connection may have closed since `wants_tx_chunk`. The chunk stays
+        // the peer connection's, which reclaims it when it is detached.
+        if inner.tx_closed {
             return;
         }
-        let chunks = inner.tx_chunks.as_mut().expect("peer chunk TX enabled");
+        let TxMemory::Chunks(chunks) = &mut inner.tx else {
+            return;
+        };
         chunks.push_back(TxChunk {
             token,
             base,
             capacity,
-            ..TxChunk::default()
+            written: 0,
+            sealed: false,
         });
-        inner.tx_chunk_request = false;
-        inner.wake_writer();
+        inner.tx_chunk_wanted = false;
+        wake(&mut inner.tx_waker);
     }
 
-    /// Point the reader at the connection's mapped DMA staging region. Must be
-    /// set before any `push_segment`.
-    pub fn set_staging(&self, base_addr: usize, len: usize) {
+    /// The memory of both directions is about to go. When this returns no read or
+    /// write touches it any more: reads return end of stream, writes fail.
+    pub(crate) fn detach(&self) {
         let mut inner = self.inner.lock().unwrap();
-        inner.staging_base = base_addr;
-        inner.staging_len = len;
+        inner.detached = true;
+        inner.rx_closed = true;
+        inner.rx_segments.clear();
+        inner.rx_delivered_ns.clear();
+        inner.rx_read = 0;
+        inner.tx = TxMemory::Pending;
+        wake(&mut inner.rx_waker);
+        wake(&mut inner.tx_waker);
     }
 
-    /// Point the writer at the connection's mapped tx_staging region (usable
-    /// length, i.e. minus any C-side reserved tail). Wakes writers that were
-    /// waiting for the reverse path to come up.
-    pub fn set_tx_staging(&self, base_addr: usize, len: usize) {
+    /// The bytes at `offset` arrived.
+    pub(crate) fn push_segment(&self, offset: u32, len: u32) {
         let mut inner = self.inner.lock().unwrap();
-        inner.tx_base = base_addr;
-        inner.tx_len = len;
-        inner.wake_writer();
-    }
-
-    /// The connection is being torn down: the tx staging pointer is about to
-    /// be freed. Further writes fail; the driver stops publishing.
-    pub fn clear_tx_staging(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.tx_dead = true;
-        inner.tx_len = 0;
-        if let Some(chunks) = inner.tx_chunks.as_mut() {
-            chunks.clear();
-        }
-        inner.wake_writer();
-        inner.wake_driver();
-    }
-
-    /// Get the latest DPU RX consumed position if a segment was fully consumed
-    /// since the last call, clearing the changed flag. This does not confirm
-    /// that the position has been delivered to the DPA.
-    pub fn get_dpu_rx_consumed_pos(&self) -> Option<u32> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.dpu_rx_consumed_pos_changed {
-            inner.dpu_rx_consumed_pos_changed = false;
-            Some(inner.dpu_rx_consumed_pos)
-        } else {
-            None
-        }
-    }
-
-    /// Deliver a completed recv segment `[pos, pos+len)` in the staging region
-    /// to the reading stack (zero-copy: no bytes are moved here).
-    pub fn push_segment(&self, pos: u32, len: u32) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.staging_base != 0 {
-            // SAFETY: [pos, pos+len) is a completed DMA segment inside the
-            // mapped staging region (same invariant as poll_read's copy).
-            let src = unsafe { (inner.staging_base as *const u8).add(pos as usize) };
-            seg_cache::probe(src);
-            if seg_cache::prefetch_on() {
-                seg_cache::prefetch(src, len as usize);
-            }
-        }
-        inner.segs.push_back((pos, len));
+        inner.rx_segments.push_back((offset, len));
         if qdelay::on() {
-            inner.seg_ts.push_back(qdelay::now_ns());
+            inner.rx_delivered_ns.push_back(qdelay::now_ns());
         }
-        inner.wake_reader();
+        wake(&mut inner.rx_waker);
     }
 
-    /// Take the `qdelay` histograms recorded since the last call.
-    pub fn take_qdelay(&self) -> Option<Box<qdelay::Probe>> {
-        self.inner.lock().unwrap().qdelay.take()
-    }
-
-    /// Deliver owned bytes to the reading stack (copy path; tests / non-DMA).
-    pub fn push_rx(&self, bytes: &[u8]) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.rx.extend_from_slice(bytes);
-        inner.wake_reader();
-    }
-
-    /// The connection is being torn down: the forward staging region is about
-    /// to be freed. Drop undelivered zero-copy segments (the peer is gone) and
-    /// return EOF to the reader; no further copies from `staging_base` happen
-    /// once this returns.
-    pub fn clear_rx_staging(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.staging_base = 0;
-        inner.segs.clear();
-        inner.seg_ts.clear();
-        inner.seg_read_off = 0;
-        inner.rx_closed = true;
-        inner.wake_reader();
-    }
-
-    /// Signal peer half-close: pending data drains, then reads return EOF.
-    pub fn close_rx(&self) {
+    /// Nothing follows the segments pushed so far.
+    pub(crate) fn close_rx(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.rx_closed = true;
-        inner.wake_reader();
+        wake(&mut inner.rx_waker);
     }
 
-    /// Next contiguous unpublished run `[pos, pos+len)` in tx staging, if any.
-    /// In peer arena mode returns (chunk token, body bytes) and seals the chunk.
-    /// Runs never cross the buffer wrap; call again after `advance_publish` to
-    /// pick up the wrapped remainder. Does not consume - the driver reports
-    /// what the DMA layer actually accepted via [`advance_publish`].
-    pub fn take_staged(&self) -> Option<(u32, u32)> {
+    /// The staging offset up to which everything was read, when it moved.
+    pub(crate) fn take_rx_consumed(&self) -> Option<u32> {
+        self.inner.lock().unwrap().rx_consumed.take()
+    }
+
+    /// The next bytes to publish: (ring offset, length), up to the ring's end, or
+    /// (chunk token, length). `advance_published` tells how many were.
+    pub(crate) fn staged(&self) -> Option<(u32, u32)> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.tx_dead {
-            return None;
-        }
-        if let Some(chunks) = inner.tx_chunks.as_mut() {
-            let chunk = chunks.front_mut()?;
-            if chunk.written == 0 {
-                return None;
+        let (written, published) = (inner.tx_written, inner.tx_published);
+        match &mut inner.tx {
+            TxMemory::Pending => None,
+            TxMemory::Ring { len, .. } => {
+                let offset = (published % *len as u64) as usize;
+                let count = ((written - published) as usize).min(*len - offset);
+                (count > 0).then_some((offset as u32, count as u32))
             }
-            // No writer can append after the driver builds this frame's header,
-            // even when carrier pressure makes publication retry on a later tick.
-            chunk.sealed = true;
-            return Some((chunk.token, chunk.written as u32));
+            TxMemory::Chunks(chunks) => {
+                let chunk = chunks.front_mut().filter(|chunk| chunk.written > 0)?;
+                // The frame's length is fixed now, also when the driver has to try
+                // again later.
+                chunk.sealed = true;
+                Some((chunk.token, chunk.written as u32))
+            }
         }
-        if inner.tx_len == 0 {
-            return None;
-        }
-        let unpublished = inner.tx_unpublished();
-        if unpublished == 0 {
-            return None;
-        }
-        let off = (inner.tx_publish % inner.tx_len as u64) as usize;
-        let run = (unpublished as usize).min(inner.tx_len - off);
-        Some((off as u32, run as u32))
     }
 
-    /// Mark bytes submitted to DMA. Submission does not free writer room.
-    pub fn advance_publish(&self, n: u32) {
-        if n == 0 {
+    /// The transport took `count` of the staged bytes, of a chunk all or none.
+    /// Their memory is still in use.
+    pub(crate) fn advance_published(&self, count: u32) {
+        if count == 0 {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        debug_assert!(n as u64 <= inner.tx_unpublished());
-        if let Some(chunks) = inner.tx_chunks.as_mut() {
-            let chunk = chunks.pop_front().expect("published peer chunk");
-            assert!(
-                chunk.sealed && n as usize == chunk.written,
-                "partial peer frame publication"
-            );
+        if let TxMemory::Chunks(chunks) = &mut inner.tx {
+            let chunk = chunks.pop_front().expect("published chunk");
+            assert!(chunk.sealed && count as usize == chunk.written);
         }
-        inner.tx_publish += n as u64;
-        if inner.tx_run_start != 0 && inner.tx_unpublished() == 0 {
-            let waited = qdelay::now_ns().saturating_sub(inner.tx_run_start);
-            inner.tx_run_start = 0;
-            inner.probe().tx.record(waited);
+        inner.tx_published += u64::from(count);
+        debug_assert!(inner.tx_published <= inner.tx_written);
+        if inner.tx_published == inner.tx_written {
+            if let Some(written) = inner.tx_written_ns.take() {
+                let waited = qdelay::now_ns().saturating_sub(written);
+                inner.delays().tx.record(waited);
+            }
         }
     }
 
-    /// Complete the contiguous successful prefix of this flow's DMA copies.
-    /// An old handle cannot reclaim a new flow's storage after detach.
-    pub fn advance_completed(&self, end: u64) -> io::Result<()> {
+    /// The first `end` bytes of the stream arrived: a ring's room is free again.
+    pub(crate) fn advance_completed(&self, end: u64) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.tx_dead {
+        if inner.detached || end == inner.tx_completed {
             return Ok(());
         }
-        if end < inner.tx_completed || end > inner.tx_publish {
+        if end < inner.tx_completed || end > inner.tx_published {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid DMA completion cursor",
+                "completion outside the published bytes",
             ));
         }
-        if end != inner.tx_completed {
-            inner.tx_completed = end;
-            inner.wake_writer();
-            if inner.tx_closed {
-                inner.wake_driver();
-            }
+        inner.tx_completed = end;
+        wake(&mut inner.tx_waker);
+        if inner.tx_closed {
+            wake(&mut inner.driver_waker);
         }
         Ok(())
     }
 
-    /// True exactly once, when the stack shut down its write half and staging
-    /// DMA-completed: the driver then ends the stream toward the host.
-    pub fn take_fin(&self) -> bool {
+    /// True once, when the connection writes no more and all it wrote arrived.
+    pub(crate) fn take_fin(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if inner.fin_taken || !inner.tx_closed || inner.tx_completed != inner.tx_write {
-            return false;
-        }
-        inner.fin_taken = true;
-        true
+        let ready = inner.fin_ready();
+        inner.fin_taken |= ready;
+        ready
     }
 
-    /// True once the stack shut down its write half and staging fully drained.
-    pub fn tx_finished(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.tx_closed && inner.tx_completed == inner.tx_write
-    }
-
-    /// True while the reader still has undelivered/undrained data.
-    pub fn has_rx(&self) -> bool {
-        self.inner.lock().unwrap().rx_has_data()
-    }
-
-    /// Wait for TX/FIN or consumed RX credit that the driver must publish.
-    pub fn poll_driver_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Ready while the connection left the driver something to do.
+    pub(crate) fn poll_driver_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.tx_chunk_request {
-            inner.tx_chunk_request = false;
-            return Poll::Ready(());
-        }
-        if inner.dpu_rx_consumed_pos_changed
-            || inner.tx_unpublished() > 0
-            || (inner.tx_closed && !inner.fin_taken && inner.tx_completed == inner.tx_write)
+        if std::mem::take(&mut inner.tx_chunk_wanted)
+            || inner.rx_consumed.is_some()
+            || inner.tx_written > inner.tx_published
+            || inner.fin_ready()
         {
             return Poll::Ready(());
         }
         inner.driver_waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+
+    /// The delays recorded since the last call.
+    pub(crate) fn take_qdelay(&self) -> Option<Box<qdelay::Delays>> {
+        self.inner.lock().unwrap().delays.take()
+    }
+
+    /// Delivers `bytes` from memory of their own.
+    #[cfg(test)]
+    pub(crate) fn push_bytes(&self, bytes: &[u8]) {
+        let staging: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
+        self.set_rx_staging(staging.as_ptr() as usize, staging.len());
+        self.push_segment(0, staging.len() as u32);
     }
 }
 
@@ -833,7 +483,7 @@ mod tests {
     #[test]
     fn peer_chunks_keep_headers_and_sealed_payloads_immutable() {
         let (mut io, handle) = pair();
-        handle.enable_tx_chunks();
+        handle.use_tx_chunks();
         let mut first = vec![0x7b; 68];
         let mut second = vec![0x7c; 68];
         handle.add_tx_chunk(10, first.as_mut_ptr() as usize + 64, 4);
@@ -843,21 +493,21 @@ mod tests {
             Pin::new(&mut io).poll_write(&mut cx, b"ab"),
             Poll::Ready(Ok(2))
         ));
-        assert_eq!(handle.take_staged(), Some((10, 2)));
+        assert_eq!(handle.staged(), Some((10, 2)));
         // A pressured/retried frame is sealed. Later H2 writes use the next
         // chunk rather than changing the published length or its header bytes.
         assert!(matches!(
             Pin::new(&mut io).poll_write(&mut cx, b"cdefg"),
             Poll::Ready(Ok(4))
         ));
-        assert_eq!(handle.take_staged(), Some((10, 2)));
+        assert_eq!(handle.staged(), Some((10, 2)));
         assert_eq!(&first[64..66], b"ab");
         assert!(first[..64].iter().all(|b| *b == 0x7b));
         assert_eq!(&second[64..], b"cdef");
         assert!(second[..64].iter().all(|b| *b == 0x7c));
-        handle.advance_publish(2);
-        assert_eq!(handle.take_staged(), Some((11, 4)));
-        handle.advance_publish(4);
+        handle.advance_published(2);
+        assert_eq!(handle.staged(), Some((11, 4)));
+        handle.advance_published(4);
         handle.advance_completed(6).unwrap();
         // An ACK does not hand old chunk pointers back to the writer. Only a
         // new C arena lease (after NIC completion) can make memory writable.
@@ -867,13 +517,13 @@ mod tests {
         assert_eq!(&second[64..], b"cdef");
         assert!(Pin::new(&mut io).poll_shutdown(&mut cx).is_ready());
         assert!(handle.take_fin());
-        handle.clear_tx_staging();
+        handle.detach();
     }
 
     #[test]
     fn peer_chunks_wait_for_lease_and_detach_fences_writes() {
         let (mut io, handle) = pair();
-        handle.enable_tx_chunks();
+        handle.use_tx_chunks();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut io).poll_write(&mut cx, b"abc").is_pending());
         let mut data = vec![0u8; 8];
@@ -882,15 +532,15 @@ mod tests {
             Pin::new(&mut io).poll_write(&mut cx, b"abc"),
             Poll::Ready(Ok(3))
         ));
-        assert_eq!(handle.take_staged(), Some((1, 3)));
-        handle.advance_publish(3);
+        assert_eq!(handle.staged(), Some((1, 3)));
+        handle.advance_published(3);
         assert!(Pin::new(&mut io).poll_shutdown(&mut cx).is_ready());
         assert!(!handle.take_fin());
         handle.advance_completed(3).unwrap();
         assert!(handle.take_fin());
-        handle.clear_tx_staging();
+        handle.detach();
         handle.add_tx_chunk(2, data.as_mut_ptr() as usize, data.len());
-        assert_eq!(handle.take_staged(), None);
+        assert_eq!(handle.staged(), None);
         assert!(matches!(
             Pin::new(&mut io).poll_write(&mut cx, b"x"),
             Poll::Ready(Err(_))
@@ -916,7 +566,7 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        handle.push_rx(b"hello dma");
+        handle.push_bytes(b"hello dma");
 
         assert_eq!(reader.await.unwrap(), b"hello dma");
     }
@@ -924,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn eof_after_close() {
         let (mut io, handle) = pair();
-        handle.push_rx(b"tail");
+        handle.push_bytes(b"tail");
         handle.close_rx();
 
         let mut out = Vec::new();
@@ -941,7 +591,7 @@ mod tests {
                 .into_boxed_slice(),
         );
         let (mut io, handle) = pair();
-        handle.set_staging(staging.as_ptr() as usize, staging.len());
+        handle.set_rx_staging(staging.as_ptr() as usize, staging.len());
         // Two segments referencing offsets within the staging region.
         handle.push_segment(4, 14); // "GET / HTTP/1.1"
         handle.push_segment(18, 4); // "\r\n\r\n"
@@ -967,7 +617,7 @@ mod tests {
         }
         let staging = b"data";
         let (mut io, handle) = pair();
-        handle.set_staging(staging.as_ptr() as usize, staging.len());
+        handle.set_rx_staging(staging.as_ptr() as usize, staging.len());
         handle.push_segment(0, 4);
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(count.clone());
@@ -980,7 +630,7 @@ mod tests {
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         // A consumed segment remains ready even if it preceded registration.
         assert!(handle.poll_driver_ready(&mut cx).is_ready());
-        assert_eq!(handle.get_dpu_rx_consumed_pos(), Some(4));
+        assert_eq!(handle.take_rx_consumed(), Some(4));
         assert!(handle.poll_driver_ready(&mut cx).is_pending());
     }
 
@@ -1003,7 +653,7 @@ mod tests {
 
         let buf = tx_staging(&handle, 64);
         let _io = (&mut w).await.unwrap();
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (0, 5));
         assert_eq!(&buf[..5], b"early");
     }
@@ -1016,19 +666,19 @@ mod tests {
         io.write_all(b"ping").await.unwrap();
         poll_fn(|cx| handle.poll_driver_ready(cx)).await;
 
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (0, 4));
         assert_eq!(&buf[..4], b"ping");
-        handle.advance_publish(4);
-        assert!(handle.take_staged().is_none());
+        handle.advance_published(4);
+        assert!(handle.staged().is_none());
 
         // Small writes coalesce into one contiguous run.
         io.write_all(b"ab").await.unwrap();
         io.write_all(b"cd").await.unwrap();
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (4, 4));
         assert_eq!(&buf[4..8], b"abcd");
-        handle.advance_publish(4);
+        handle.advance_published(4);
     }
 
     #[tokio::test]
@@ -1037,9 +687,9 @@ mod tests {
         let buf = tx_staging(&handle, 8);
 
         io.write_all(b"abcdef").await.unwrap(); // [0..6)
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (0, 6));
-        handle.advance_publish(6);
+        handle.advance_published(6);
         handle.advance_completed(6).unwrap();
 
         // 6 more bytes: 2 fit before the end, 4 wrap to the front.
@@ -1047,13 +697,13 @@ mod tests {
         assert_eq!(&buf[6..8], b"gh");
         assert_eq!(&buf[..4], b"ijkl");
 
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (6, 2)); // run stops at the wrap
-        handle.advance_publish(2);
-        let (pos, len) = handle.take_staged().unwrap();
+        handle.advance_published(2);
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (0, 4)); // wrapped remainder
-        handle.advance_publish(4);
-        assert!(handle.take_staged().is_none());
+        handle.advance_published(4);
+        assert!(handle.staged().is_none());
     }
 
     #[tokio::test]
@@ -1070,8 +720,8 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!blocked.is_finished(), "full staging must backpressure");
 
-        let (_, len) = handle.take_staged().unwrap();
-        handle.advance_publish(len);
+        let (_, len) = handle.staged().unwrap();
+        handle.advance_published(len);
         tokio::task::yield_now().await;
         assert!(
             !blocked.is_finished(),
@@ -1080,13 +730,13 @@ mod tests {
         handle.advance_completed(len as u64).unwrap();
 
         let mut io = (&mut blocked).await.unwrap();
-        let (pos, len) = handle.take_staged().unwrap();
+        let (pos, len) = handle.staged().unwrap();
         assert_eq!((pos, len), (0, 1)); // wrapped to the front
 
-        handle.advance_publish(1);
+        handle.advance_published(1);
         handle.advance_completed(9).unwrap();
         io.shutdown().await.unwrap();
-        assert!(handle.tx_finished());
+        assert!(handle.take_fin());
     }
 
     #[tokio::test]
@@ -1097,10 +747,9 @@ mod tests {
         io.shutdown().await.unwrap();
         assert!(!handle.take_fin(), "staged bytes precede the end of stream");
 
-        let (_, len) = handle.take_staged().unwrap();
-        handle.advance_publish(len);
+        let (_, len) = handle.staged().unwrap();
+        handle.advance_published(len);
         assert!(!handle.take_fin());
-        assert!(!handle.tx_finished());
         handle.advance_completed(len as u64).unwrap();
         assert!(handle.take_fin());
         assert!(!handle.take_fin());
@@ -1115,7 +764,7 @@ mod tests {
         let (mut io, handle) = pair();
         let buf = tx_staging(&handle, 8);
         io.write_all(b"abcdefgh").await.unwrap();
-        handle.advance_publish(8);
+        handle.advance_published(8);
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(Pin::new(&mut io).poll_write(&mut cx, b"BAD").is_pending());
         assert_eq!(buf, b"abcdefgh");
@@ -1143,12 +792,12 @@ mod tests {
         let (mut old, old_handle) = pair();
         let buf = tx_staging(&old_handle, 8);
         old.write_all(b"old-data").await.unwrap();
-        old_handle.advance_publish(8);
-        old_handle.clear_tx_staging();
+        old_handle.advance_published(8);
+        old_handle.detach();
         let (mut new, new_handle) = pair();
         new_handle.set_tx_staging(buf.as_ptr() as usize, 8);
         new.write_all(b"new-data").await.unwrap();
-        new_handle.advance_publish(8);
+        new_handle.advance_published(8);
         old_handle.advance_completed(8).unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(Pin::new(&mut new).poll_write(&mut cx, b"x").is_pending());
@@ -1157,14 +806,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleared_staging_fails_writes() {
+    async fn detach_ends_reads_and_writes() {
         let (mut io, handle) = pair();
-        let _buf = tx_staging(&handle, 16);
+        let buf = tx_staging(&handle, 16);
+        handle.push_bytes(b"unread");
         io.write_all(b"ok").await.unwrap();
-        handle.advance_publish(2);
+        handle.detach();
 
-        handle.clear_tx_staging();
+        let mut read = Vec::new();
+        io.read_to_end(&mut read).await.unwrap();
+        assert!(read.is_empty());
         assert!(io.write_all(b"nope").await.is_err());
-        assert!(handle.take_staged().is_none());
+        assert!(handle.staged().is_none());
+        assert_eq!(&buf[..4], b"ok\0\0");
     }
 }

@@ -1,16 +1,19 @@
-//! Per-slot request counters for the dispatcher's flow placement. The acceptor
-//! registers a client connection's counters (filled by the HTTP layer, see
-//! `linkerd_proxy_http::flow_stats`) under its worker and slot; the driver
-//! copies them to the slot's C connection, where the dispatcher reads them.
+//! The client connections' request counters, by worker and slot. The acceptor
+//! registers them and the HTTP layer counts (`linkerd_proxy_http::flow_stats`);
+//! the driver hands them to the dispatcher, whose placement uses them.
 
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
 };
 
-/// Cumulative: requests, CPU ns, residence ns, backend ns, instructions. The
-/// dispatcher takes all five (`DMESH_FLOW_STATS`).
+/// Cumulative, in the order of `struct dmesh_flow_counters`: requests, CPU ns,
+/// residence ns, backend ns, instructions.
 pub type Counters = [AtomicU64; 5];
+pub(crate) const INSTRUCTIONS: usize = 4;
 
 type Registry = Mutex<HashMap<(usize, usize), Arc<Counters>>>;
 
@@ -19,40 +22,31 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Default::default)
 }
 
-/// The connection on `slot` of `worker` counts into `counters`.
 pub fn register(worker: usize, slot: usize, counters: Arc<Counters>) {
     registry().lock().unwrap().insert((worker, slot), counters);
 }
 
-/// The connection on `slot` closed; a later connection's counters stay.
+/// The connection closed. A later connection's counters on the slot stay.
 pub fn unregister(worker: usize, slot: usize, counters: &Arc<Counters>) {
-    let mut r = registry().lock().unwrap();
-    if r.get(&(worker, slot))
-        .is_some_and(|c| Arc::ptr_eq(c, counters))
+    let mut registry = registry().lock().unwrap();
+    if registry
+        .get(&(worker, slot))
+        .is_some_and(|current| Arc::ptr_eq(current, counters))
     {
-        r.remove(&(worker, slot));
+        registry.remove(&(worker, slot));
     }
 }
 
-/// Each registered slot of `worker` with all its counters' current values.
-pub fn snapshot_all(worker: usize) -> Vec<(usize, [u64; 5])> {
-    use std::sync::atomic::Ordering::Relaxed;
+/// The worker's slots with their counters' current values.
+pub fn snapshot(worker: usize) -> Vec<(usize, [u64; 5])> {
     registry()
         .lock()
         .unwrap()
         .iter()
-        .filter(|((w, _), _)| *w == worker)
-        .map(|((_, slot), c)| (*slot, std::array::from_fn(|i| c[i].load(Relaxed))))
+        .filter(|((owner, _), _)| *owner == worker)
+        .map(|((_, slot), counters)| {
+            let values = std::array::from_fn(|i| counters[i].load(Relaxed));
+            (*slot, values)
+        })
         .collect()
-}
-
-/// Each registered slot of `worker` with its counters' current values.
-pub(crate) fn snapshot(worker: usize, out: &mut Vec<(usize, [u64; 5])>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    out.clear();
-    for ((w, slot), c) in registry().lock().unwrap().iter() {
-        if *w == worker {
-            out.push((*slot, std::array::from_fn(|i| c[i].load(Relaxed))));
-        }
-    }
 }

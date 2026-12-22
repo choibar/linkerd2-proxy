@@ -164,10 +164,12 @@ async fn outbound_filters_then_lb_then_selected_endpoint_policy() {
         lookups.lock().push(addr);
         assert_ne!(addr.port(), 80, "policy uses endpoint, not Service port");
         if addr == denied {
-            Ok(Box::pin(futures::future::ready(Ok(http::Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Default::default())
-                .unwrap()))))
+            Ok(Box::pin(futures::future::ready(Ok(
+                http::Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Default::default())
+                    .unwrap(),
+            ))))
         } else {
             Err(request)
         }

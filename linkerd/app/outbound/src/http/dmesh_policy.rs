@@ -1,18 +1,36 @@
-//! Apply DMA inbound policy to the endpoint actually selected by routing/LB.
-//! Each request carries a hook for its connection's endpoint policy state.
+//! Hands each request of a DMA connection to that connection's inbound policy
+//! once routing and load balancing selected its endpoint. The connection's
+//! acceptor put the policy on the request as an `EndpointPolicy` extension.
 use linkerd_app_core::{
-    proxy::{http, tap},
+    proxy::{
+        http::{self, conn_wrap},
+        tap,
+    },
     svc::{self, NewService, Param, Service, ServiceExt},
     transport::{Remote, ServerAddr},
     Error,
 };
 use std::{
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
+
+/// The workload the policy controller keeps a Pod's inbound policy under, from
+/// the labels the destination service gives the Pod's endpoints (Kubernetes
+/// names need no JSON escaping). `None` for an endpoint that is no Pod.
+pub fn labeled_pod_workload(labels: &tap::Labels) -> Option<Arc<str>> {
+    Some(pod_workload(labels.get("namespace")?, labels.get("pod")?))
+}
+
+/// The name the policy controller knows a Pod by. Kubernetes names need no JSON
+/// escaping.
+pub fn pod_workload(namespace: &str, pod: &str) -> Arc<str> {
+    format!(r#"{{"ns":"{namespace}","pod":"{pod}"}}"#).into()
+}
 
 /// How long an endpoint found local is taken as local before asking again: the
 /// peer topology may arrive after the endpoint does. A remote one stays remote
@@ -33,7 +51,7 @@ where
             target,
             inner,
             node_mode: dmesh_doca::node_pool_http::enabled(),
-            remote: false,
+            is_remote: false,
             local_until: None,
             workload: None,
         })
@@ -45,26 +63,27 @@ struct Policy<T> {
     target: T,
     inner: SharedHttp,
     node_mode: bool,
-    /// The endpoint's facts, found by its first request rather than every one:
-    /// whether a remote peer serves it (and until when a local finding holds),
-    /// and its Pod workload from discovery.
-    remote: bool,
+    /// Whether a remote peer serves the endpoint. This and the workload are found
+    /// by the endpoint's first request rather than every one.
+    is_remote: bool,
+    /// Until when a finding that the endpoint is local holds.
     local_until: Option<Instant>,
+    /// The endpoint's Pod workload from discovery, if it is a Pod.
     workload: Option<Option<Arc<str>>>,
 }
 
 impl<T> Policy<T> {
-    fn remote(&mut self, address: std::net::SocketAddr) -> bool {
-        if self.remote {
+    fn is_remote(&mut self, address: SocketAddr) -> bool {
+        if self.is_remote {
             return true;
         }
         let now = Instant::now();
         if self.local_until.is_some_and(|until| now < until) {
             return false;
         }
-        self.remote = dmesh_doca::peer::is_remote(address);
+        self.is_remote = dmesh_doca::peer::is_remote(address);
         self.local_until = Some(now + LOCAL_RECHECK);
-        self.remote
+        self.is_remote
     }
 }
 
@@ -74,7 +93,7 @@ where
 {
     type Response = http::Response<http::BoxBody>;
     type Error = Error;
-    type Future = Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Error>> + Send>>;
+    type Future = conn_wrap::HttpFuture;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let result = self.inner.poll_ready(cx);
@@ -90,10 +109,10 @@ where
         let Remote(ServerAddr(address)) = self.target.param();
         let policy = request
             .extensions_mut()
-            .remove::<http::conn_wrap::EndpointPolicy>();
+            .remove::<conn_wrap::EndpointPolicy>();
         // Managed node-H2 requests are authorized by the verified destination
         // adapter, which also handles same-node delivery.
-        let node_managed = self.node_mode
+        let is_node_managed = self.node_mode
             && (request
                 .extensions()
                 .get::<dmesh_doca::origin::OriginalDestination>()
@@ -105,20 +124,14 @@ where
         // The destination DPU enforces inbound policy for remote peer flows.
         // The source has already selected the exact Pod endpoint before here.
         let request = match policy {
-            Some(policy) if !node_managed && !self.remote(address) => {
+            Some(policy) if !is_node_managed && !self.is_remote(address) => {
                 let target = &self.target;
                 let workload = self
                     .workload
-                    .get_or_insert_with(|| {
-                        target.dst_labels(&request).and_then(|labels| {
-                            let ns = labels.get("namespace")?;
-                            let pod = labels.get("pod")?;
-                            Some(Arc::from(format!(r#"{{"ns":"{ns}","pod":"{pod}"}}"#)))
-                        })
-                    })
+                    .get_or_insert_with(|| labeled_pod_workload(&target.dst_labels(&request)?))
                     .clone();
                 let inner = &self.inner;
-                let transport = || http::conn_wrap::BoxHttp::new(inner.clone());
+                let transport = || conn_wrap::BoxHttp::new(inner.clone());
                 match (policy.0)(address, workload, inner.id(), &transport, request) {
                     Ok(response) => return response,
                     Err(request) => request,
@@ -128,7 +141,7 @@ where
         };
         // No inbound role here: this endpoint's transport, called in place when
         // it is ready now.
-        match http::conn_wrap::call_now(&mut self.inner, request) {
+        match conn_wrap::call_now(&mut self.inner, request) {
             Ok(response) => response,
             Err(request) => {
                 self.inner.release();
@@ -188,7 +201,7 @@ impl Service<http::Request<http::BoxBody>> for SharedHttp {
         // again: it never waits in the lock's queue (where it could be granted
         // the lock and keep it) and lets the lock go if the transport is not
         // ready.
-        let probe = http::conn_wrap::probing();
+        let probe = conn_wrap::probing();
         if self.ready.is_none() {
             // Uncontended (the common case): no future to box.
             if self.locking.is_none() {
@@ -227,7 +240,6 @@ impl Service<http::Request<http::BoxBody>> for SharedHttp {
 mod tests {
     use super::*;
     use linkerd_app_core::tls;
-    use std::net::SocketAddr;
 
     struct Endpoint(SocketAddr);
 
@@ -267,14 +279,14 @@ mod tests {
         let service = Policy {
             target: Endpoint(endpoint),
             node_mode: true,
-            remote: false,
+            is_remote: false,
             local_until: None,
             workload: None,
             inner: SharedHttp::new(svc::BoxHttp::new(svc::mk(
                 move |req: http::Request<http::BoxBody>| async move {
                     assert!(req
                         .extensions()
-                        .get::<http::conn_wrap::EndpointPolicy>()
+                        .get::<conn_wrap::EndpointPolicy>()
                         .is_none());
                     let original = req
                         .extensions()
@@ -292,7 +304,7 @@ mod tests {
         let mut req = http::Request::new(http::BoxBody::default());
         req.extensions_mut().insert(original);
         req.extensions_mut()
-            .insert(http::conn_wrap::EndpointPolicy(Arc::new(|_, _, _, _, _| {
+            .insert(conn_wrap::EndpointPolicy(Arc::new(|_, _, _, _, _| {
                 panic!("shared node requests must not query inbound policy at the source")
             })));
         service.oneshot(req).await.unwrap();
@@ -310,16 +322,16 @@ mod tests {
         let mut probed = shared.clone();
         let request = || http::Request::new(http::BoxBody::default());
         // Not ready: the request comes back and the lock is free.
-        assert!(http::conn_wrap::call_now(&mut probed, request()).is_err());
+        assert!(conn_wrap::call_now(&mut probed, request()).is_err());
         assert!(shared.inner.try_lock().is_ok());
         // Held by another handle: the probe does not queue for it.
         let held = shared.inner.clone().try_lock_owned().unwrap();
-        assert!(http::conn_wrap::call_now(&mut probed, request()).is_err());
+        assert!(conn_wrap::call_now(&mut probed, request()).is_err());
         assert!(probed.locking.is_none() && probed.ready.is_none());
         drop(held);
         // Ready: called in place, and the lock is free again.
         backend.allow(1);
-        let response = http::conn_wrap::call_now(&mut probed, request())
+        let response = conn_wrap::call_now(&mut probed, request())
             .ok()
             .expect("ready transport is called in place");
         assert!(shared.inner.try_lock().is_ok());

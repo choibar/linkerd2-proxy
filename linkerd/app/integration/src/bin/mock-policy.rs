@@ -47,6 +47,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let routes = dmesh_routing::from_env().map_err(std::io::Error::other)?;
+    for flag in ["MOCK_POLICY_ECHO_TARGET", "MOCK_OUTBOUND_OPAQUE"] {
+        if routes.is_some() && std::env::var_os(flag).is_some() {
+            return Err(format!("DMESH_ROUTES conflicts with {flag}").into());
+        }
+    }
     let svc = Policy {
         inbound,
         backend,

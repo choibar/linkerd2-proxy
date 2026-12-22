@@ -94,15 +94,6 @@ pub fn from_env() -> Result<Option<watch::Receiver<Arc<Manifest>>>, String> {
     let Some(path) = std::env::var_os("DMESH_ROUTES") else {
         return Ok(None);
     };
-    for flag in [
-        "MOCK_POLICY_ECHO_TARGET",
-        "MOCK_OUTBOUND_OPAQUE",
-        "MOCK_DEST_OPAQUE",
-    ] {
-        if std::env::var_os(flag).is_some() {
-            return Err(format!("DMESH_ROUTES conflicts with {flag}"));
-        }
-    }
     let path = std::path::PathBuf::from(path);
     let first = Manifest::read(&path)?;
     let (tx, rx) = watch::channel(Arc::new(first));
