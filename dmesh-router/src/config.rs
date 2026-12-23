@@ -24,7 +24,7 @@ pub struct Config {
     pub dev_pci: String,
     /// Representor PCI address of the host function.
     pub rep_pci: String,
-    /// Comch server name; `host_worker.c` connects to `DPUMesh<idx % workers>`.
+    /// Comch server name: the host's `DPUMESH_SERVER`.
     pub server_name: String,
     /// Worker threads. 1 (the default) uses the current-thread scheduler.
     pub cores: usize,
@@ -86,9 +86,9 @@ impl Config {
 fn parse_routes(spec: &str) -> Result<HashMap<String, SocketAddr>, String> {
     let mut routes = HashMap::new();
     for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let (authority, addr) = entry
-            .split_once('=')
-            .ok_or_else(|| format!("DMESH_ROUTER_ROUTES: '{entry}' is not <authority>=<ip:port>"))?;
+        let (authority, addr) = entry.split_once('=').ok_or_else(|| {
+            format!("DMESH_ROUTER_ROUTES: '{entry}' is not <authority>=<ip:port>")
+        })?;
         let addr = addr
             .trim()
             .parse()

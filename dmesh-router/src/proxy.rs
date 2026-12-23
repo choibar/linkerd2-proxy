@@ -48,12 +48,12 @@ fn hop_by_hop() -> [HeaderName; 9] {
     ]
 }
 
-pub async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Result<Response<ResBody>, Infallible> {
+pub async fn handle(
+    req: Request<Incoming>,
+    ctx: Arc<Ctx>,
+) -> Result<Response<ResBody>, Infallible> {
     let authority = authority_of(&req);
-    let key = ctx
-        .cfg
-        .route(authority.as_deref())
-        .unwrap_or(ctx.dst);
+    let key = ctx.cfg.route(authority.as_deref()).unwrap_or(ctx.dst);
 
     let (sender, key) = match backend::acquire(key, ctx.cfg.backend_wait).await {
         Some(sender) => (sender, key),
@@ -158,7 +158,9 @@ fn no_backend(key: SocketAddr) -> Response<ResBody> {
 }
 
 fn status(status: StatusCode) -> Response<ResBody> {
-    let body = Empty::<Bytes>::new().map_err(|never| match never {}).boxed();
+    let body = Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed();
     let mut res = Response::new(body);
     *res.status_mut() = status;
     res

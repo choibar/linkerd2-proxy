@@ -28,13 +28,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| DEFAULT_BACKEND.to_string())
         .parse::<SocketAddr>()?;
 
+    let routes = dmesh_routing::from_env().map_err(std::io::Error::other)?;
+    if routes.is_some() && std::env::var_os("MOCK_DEST_OPAQUE").is_some() {
+        return Err("DMESH_ROUTES conflicts with MOCK_DEST_OPAQUE".into());
+    }
+
     eprintln!("mock destination serving on {addr}");
     eprintln!("destination endpoint: {backend}");
 
     Server::builder()
         .add_service(destination_server::DestinationServer::new(Destination {
             backend,
-            routes: dmesh_routing::from_env().map_err(std::io::Error::other)?,
+            routes,
         }))
         .serve(addr)
         .await?;

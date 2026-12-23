@@ -1,12 +1,14 @@
 //! Worker-owned RDMA connection adapter. Only control requests cross the channel;
 //! L7 reads RX staging and writes registered TX arena chunks through DmeshIo.
 use crate::{
-    origin::WireOrigin, DmeshIo, DmeshIoHandle, FlowId, FlowKey, FlowLocation, PeerOrigin,
+    origin::WireOrigin,
+    worker::{from_network_order, network_order, RawWorker, Worker},
+    DmeshIo, DmeshIoHandle, FlowId, FlowKey, PeerOrigin,
 };
 use std::{
     collections::{HashMap, HashSet},
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{SocketAddr, SocketAddrV4},
     os::{
         raw::c_void,
         unix::io::{AsRawFd, RawFd},
@@ -30,7 +32,7 @@ struct Info {
     state: u8,
 }
 extern "C" {
-    fn dmesh_doca_peer_worker(objects: *mut c_void) -> *mut c_void;
+    fn dmesh_worker_peer(worker: *mut RawWorker) -> *mut c_void;
     fn peer_node_connections(worker: *mut c_void) -> *mut c_void;
     fn peer_node_worker_progress(worker: *mut c_void) -> i32;
     fn peer_node_worker_fds(worker: *mut c_void, carrier: *mut i32, msgq: *mut i32) -> i32;
@@ -45,11 +47,9 @@ extern "C" {
         token: *mut u32,
     ) -> i32;
     fn peer_connection_next(w: *mut c_void, cursor: *mut u32, info: *mut Info) -> i32;
-    fn peer_connection_buffers(
+    fn peer_connection_rx_staging(
         w: *mut c_void,
         token: u32,
-        tx: *mut *mut c_void,
-        tx_bytes: *mut usize,
         rx: *mut *mut c_void,
         rx_bytes: *mut usize,
     ) -> i32;
@@ -107,7 +107,7 @@ pub fn is_remote(address: SocketAddr) -> bool {
     let SocketAddr::V4(addr) = address else {
         return false;
     };
-    let status = unsafe { peer_node_remote(u32::from_ne_bytes(addr.ip().octets()), addr.port()) };
+    let status = unsafe { peer_node_remote(network_order(addr.ip()), addr.port()) };
     let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
     if status != 0 {
         seen.insert(address);
@@ -161,22 +161,26 @@ pub(crate) struct PeerDriver {
 // The parent Driver is the sole caller of every FFI operation on this owner.
 unsafe impl Send for PeerDriver {}
 impl PeerDriver {
-    pub(crate) unsafe fn new(objects: *mut c_void, id: usize) -> Option<Self> {
-        let worker = dmesh_doca_peer_worker(objects);
+    /// `None` when the worker runs without peers.
+    pub(crate) fn new(worker: &Worker) -> Option<Self> {
+        let id = worker.index();
+        let worker = unsafe { dmesh_worker_peer(worker.raw()) };
         if worker.is_null() {
             return None;
         }
-        let connections = peer_node_connections(worker);
+        let connections = unsafe { peer_node_connections(worker) };
         let (tx, requests) = mpsc::channel(64);
         let wake = Arc::new(Notify::new());
-        let node = crate::node_pool::NativeNodeDriver::new(worker,id,wake.clone());
-        if !connections.is_null() { requesters().lock().unwrap().insert(
-            id,
-            Requester {
-                tx,
-                wake: wake.clone(),
-            },
-        ); }
+        let node = unsafe { crate::node_pool::NativeNodeDriver::new(worker, id, wake.clone()) };
+        if !connections.is_null() {
+            requesters().lock().unwrap().insert(
+                id,
+                Requester {
+                    tx,
+                    wake: wake.clone(),
+                },
+            );
+        }
         Some(Self {
             node,
             worker,
@@ -214,27 +218,19 @@ impl PeerDriver {
     }
     fn make_entry(&mut self, info: &Info) -> io::Result<()> {
         let peer = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(info.src_ip.to_ne_bytes()),
+            from_network_order(info.src_ip),
             info.port,
         ));
         let (io, handle) = crate::dmesh_io_pair(peer);
-        let (mut tx, mut rx) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let (mut tx_bytes, mut rx_bytes) = (0, 0);
+        let (mut rx, mut rx_bytes) = (std::ptr::null_mut(), 0);
         if unsafe {
-            peer_connection_buffers(
-                self.connections,
-                info.token,
-                &mut tx,
-                &mut tx_bytes,
-                &mut rx,
-                &mut rx_bytes,
-            )
+            peer_connection_rx_staging(self.connections, info.token, &mut rx, &mut rx_bytes)
         } != 0
         {
             return Err(unavailable());
         }
-        handle.set_staging(rx as usize, rx_bytes);
-        handle.enable_tx_chunks();
+        handle.set_rx_staging(rx as usize, rx_bytes);
+        handle.use_tx_chunks();
         self.entries.insert(
             info.token,
             Entry {
@@ -248,8 +244,7 @@ impl PeerDriver {
     }
     fn detach(&mut self, token: u32) -> bool {
         if let Some(entry) = self.entries.remove(&token) {
-            entry.handle.clear_tx_staging();
-            entry.handle.clear_rx_staging();
+            entry.handle.detach();
             if let Some(reply) = entry.reply {
                 let _ = reply.send(Err(unavailable()));
             }
@@ -261,14 +256,16 @@ impl PeerDriver {
     }
     pub(crate) fn progress(&mut self) -> io::Result<()> {
         if let Some(node) = self.node.as_mut() {
-            if unsafe { peer_node_worker_progress(self.worker) } < 0 { return Err(unavailable()); }
+            if unsafe { peer_node_worker_progress(self.worker) } < 0 {
+                return Err(unavailable());
+            }
             return node.progress();
         }
         while let Ok(request) = self.requests.try_recv() {
             if request.reply.is_closed() {
                 continue;
             }
-            let Ok(origin) = WireOrigin::encode(&request.origin) else {
+            let Some(origin) = WireOrigin::encode(&request.origin) else {
                 let _ = request.reply.send(Err(unavailable()));
                 continue;
             };
@@ -277,7 +274,7 @@ impl PeerDriver {
                 peer_connection_open(
                     self.connections,
                     &origin,
-                    u32::from_ne_bytes(request.address.ip().octets()),
+                    network_order(request.address.ip()),
                     request.address.port(),
                     &mut token,
                 )
@@ -317,20 +314,14 @@ impl PeerDriver {
                 .expect("entry initialized");
             if let Some(io) = entry.io.take() {
                 if info.incoming != 0 {
-                    let origin = info.origin.decode().map_err(|_| unavailable())?;
+                    let origin = info.origin.decode().ok_or_else(unavailable)?;
                     let incoming = Incoming {
                         io,
                         flow: FlowId {
                             key: FlowKey::default(),
-                            location: FlowLocation {
-                                worker: self.id as u32,
-                                ..Default::default()
-                            },
-                            src: SocketAddrV4::new(Ipv4Addr::from(info.src_ip.to_ne_bytes()), 0),
-                            dst: SocketAddrV4::new(
-                                Ipv4Addr::from(info.dst_ip.to_ne_bytes()),
-                                info.port,
-                            ),
+                            worker: self.id,
+                            src: SocketAddrV4::new(from_network_order(info.src_ip), 0),
+                            dst: SocketAddrV4::new(from_network_order(info.dst_ip), info.port),
                             workload: String::new(),
                             origin: Some(origin),
                             is_backend: false,
@@ -360,10 +351,12 @@ impl PeerDriver {
                 }
             }
             let mut completed = 0;
-            if unsafe { peer_connection_completed(self.connections, info.token, &mut completed) } == 0 {
+            if unsafe { peer_connection_completed(self.connections, info.token, &mut completed) }
+                == 0
+            {
                 entry.handle.advance_completed(completed)?;
             }
-            if let Some(pos) = entry.handle.get_dpu_rx_consumed_pos() {
+            if let Some(pos) = entry.handle.take_rx_consumed() {
                 if unsafe { peer_connection_consumed(self.connections, info.token, pos) } != 0 {
                     return Err(unavailable());
                 }
@@ -389,8 +382,9 @@ impl PeerDriver {
             }
             for _ in 0..32 {
                 let (mut pos, mut bytes) = (0, 0);
-                let rc =
-                    unsafe { peer_connection_receive(self.connections, info.token, &mut pos, &mut bytes) };
+                let rc = unsafe {
+                    peer_connection_receive(self.connections, info.token, &mut pos, &mut bytes)
+                };
                 if rc == -libc::ENODATA {
                     entry.handle.close_rx();
                     break;
@@ -401,17 +395,20 @@ impl PeerDriver {
                 entry.handle.push_segment(pos, bytes);
             }
             for _ in 0..32 {
-                let Some((chunk, bytes)) = entry.handle.take_staged() else {
+                let Some((chunk, bytes)) = entry.handle.staged() else {
                     break;
                 };
-                let sent = unsafe { peer_connection_send(self.connections, info.token, chunk, bytes) };
+                let sent =
+                    unsafe { peer_connection_send(self.connections, info.token, chunk, bytes) };
                 if sent <= 0 {
                     break;
                 }
-                entry.handle.advance_publish(sent as u32);
+                entry.handle.advance_published(sent as u32);
             }
             entry.fin_pending |= entry.handle.take_fin();
-            if entry.fin_pending && unsafe { peer_connection_fin(self.connections, info.token) } == 0 {
+            if entry.fin_pending
+                && unsafe { peer_connection_fin(self.connections, info.token) } == 0
+            {
                 entry.fin_pending = false;
             }
         }

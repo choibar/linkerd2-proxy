@@ -1,5 +1,7 @@
-//! Request-specific inbound role for a shared native node H2. The destination
-//! is fixed by signed UID placement; this adapter never runs replica discovery.
+//! Serves the RPCs that other nodes' DPUs send over their shared HTTP/2
+//! connection: the destination Pod's inbound policy authorizes each one, and it
+//! goes to that Pod's host. The signed binding of the RPC fixes the Pod, so no
+//! replica is chosen here.
 use crate::dmesh::{DmeshGetPolicy, DmeshHttpWrap, DmeshInbound, DmeshPolicyWorkload, DmeshTarget};
 use dmesh_doca::{
     node_pool::Incoming,
@@ -11,84 +13,110 @@ use linkerd_app_core::{
     transport::OrigDstAddr,
     Error,
 };
-use std::{sync::Arc, time::Duration};
+use linkerd_app_inbound::policy::AllowPolicy;
+use linkerd_app_outbound::http::pod_workload;
+use std::{io, sync::Arc, time::Duration};
+
+/// How long an RPC waits for the policy of a Pod not seen before.
+const POLICY_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Request = http::Request<http::BoxBody>;
+type Response = http::Response<http::BoxBody>;
 
 pub(crate) fn install(worker: usize, get_policy: DmeshGetPolicy, wrap: DmeshHttpWrap) {
     tracing::info!(worker, "node RPC policy/Host adapter ready");
     let backends = HostBackends::default();
     node_pool_http::install(
         worker,
-        Arc::new(
-            move |verified: Verified, request: http::Request<http::BoxBody>| {
-                let get_policy = get_policy.clone();
-                let wrap = wrap.clone();
-                let backends = backends.clone();
-                Box::pin(async move {
-                    verified.check()?;
-                    tracing::debug!(worker,source_uid=%verified.source.uid,source_ip=%verified.source.ip,destination_uid=%verified.destination.uid,service_uid=%verified.service_uid,service=%verified.service_addr,"node RPC request policy bridge");
-                    let target = DmeshTarget::from_node(&verified)?;
-                    let workload = format!(
-                        "{{\"ns\":\"{}\",\"pod\":\"{}\"}}",
-                        verified.destination.namespace, verified.destination_name
-                    );
-                    let selected = DmeshPolicyWorkload {
-                        workload: workload.into(),
-                        binding: Some(
-                            format!(
-                                "{}:{}:{}",
-                                verified.service_uid,
-                                verified.service_addr,
-                                verified.destination.uid
-                            )
-                            .into(),
-                        ),
-                    };
-                    // Node stores start denied. A real destination policy must arrive;
-                    // the proxy's own startup/default policy never authorizes this RPC.
-                    let policy = tokio::time::timeout(Duration::from_secs(5), async {
-                        let DmeshInbound::Policy(mut policy) = get_policy(
-                            // Service identity remains in the binding; inbound
-                            // policy belongs to the selected Pod and targetPort.
-                            OrigDstAddr(verified.binding.registration.address),
-                            Some(selected),
-                        )
-                        .await
-                        else {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                "verified node destination has no Pod inbound policy",
-                            )
-                            .into());
-                        };
-                        while !policy.http_ready() {
-                            verified.check()?;
-                            policy.changed().await;
-                        }
-                        Ok::<_, Error>(policy)
-                    })
-                    .await??;
-                    verified.check()?;
-                    let mut invalidated = Box::pin(policy.clone().invalidated());
-                    let v = verified.clone();
-                    let service = http::conn_wrap::BoxHttp::new(svc::mk(move |request| {
-                        let backends = backends.clone();
-                        let v = v.clone();
-                        async move { backends.call(v, request).await }
-                    }));
-                    // New wrapper per RPC: client IP/TLS and destination policy cannot
-                    // leak from the first stream or from a cached Host H2 connection.
-                    let response = tokio::select! {
-                        biased;
-                        _=&mut invalidated=>return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"node RPC policy changed").into()),
-                        response=wrap(&target,policy)(service).oneshot(request)=>response?,
-                    };
-                    verified.check()?;
-                    Ok(node_pool_http::hold_response(response, invalidated))
-                })
-            },
-        ),
+        Arc::new(move |rpc: Verified, request: Request| {
+            tracing::debug!(
+                worker,
+                source_uid = %rpc.source.uid,
+                source_ip = %rpc.source.ip,
+                destination_uid = %rpc.destination.uid,
+                service_uid = %rpc.service_uid,
+                service = %rpc.service_addr,
+                "node RPC request policy bridge"
+            );
+            Box::pin(serve(
+                rpc,
+                request,
+                get_policy.clone(),
+                wrap.clone(),
+                backends.clone(),
+            ))
+        }),
     );
 }
+
+/// `rpc.check()` fails once the source, the destination or the binding between
+/// them is no longer valid, so it follows every wait.
+async fn serve(
+    rpc: Verified,
+    request: Request,
+    get_policy: DmeshGetPolicy,
+    wrap: DmeshHttpWrap,
+    backends: HostBackends,
+) -> Result<Response, Error> {
+    rpc.check()?;
+    let target = DmeshTarget::from_node(&rpc)?;
+    let policy =
+        tokio::time::timeout(POLICY_TIMEOUT, destination_policy(&rpc, get_policy)).await??;
+    rpc.check()?;
+
+    let mut invalidated = Box::pin(policy.clone().invalidated());
+    let host = {
+        let rpc = rpc.clone();
+        http::conn_wrap::BoxHttp::new(svc::mk(move |request| {
+            let (backends, rpc) = (backends.clone(), rpc.clone());
+            async move { backends.call(rpc, request).await }
+        }))
+    };
+    // One wrapper per RPC: the host's connection is shared, and neither the
+    // client's identity nor the policy may stay with it.
+    let response = tokio::select! {
+        biased;
+        _ = &mut invalidated => return Err(denied("node RPC policy changed")),
+        response = wrap(&target, policy)(host).oneshot(request) => response?,
+    };
+    rpc.check()?;
+    Ok(node_pool_http::hold_response(response, invalidated))
+}
+
+/// The inbound policy of the RPC's Pod, at the port it serves. The policy starts
+/// as a denial; the policy controller's answer must arrive, and the proxy's own
+/// default policy never stands in for it.
+async fn destination_policy(
+    rpc: &Verified,
+    get_policy: DmeshGetPolicy,
+) -> Result<AllowPolicy, Error> {
+    let pod = DmeshPolicyWorkload {
+        workload: pod_workload(&rpc.destination.namespace, &rpc.destination_name),
+        binding: Some(
+            format!(
+                "{}:{}:{}",
+                rpc.service_uid, rpc.service_addr, rpc.destination.uid
+            )
+            .into(),
+        ),
+    };
+    let address = OrigDstAddr(rpc.binding.registration.address);
+    let DmeshInbound::Policy(mut policy) = get_policy(address, Some(pod)).await else {
+        return Err(denied(
+            "verified node destination has no Pod inbound policy",
+        ));
+    };
+    while !policy.http_ready() {
+        rpc.check()?;
+        policy.changed().await;
+    }
+    Ok(policy)
+}
+
+fn denied(reason: &'static str) -> Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason).into()
+}
+
 pub(crate) fn receive(worker: usize, mut incoming: Incoming) {
     tokio::spawn(async move {
         let result = tokio::time::timeout(node_pool_http::RPC_TIMEOUT, async move {

@@ -92,13 +92,6 @@ fn main() {
             eprintln!("Invalid DMA routes: {error}");
             std::process::exit(EX_USAGE);
         }
-        match dmesh_doca::initialize() {
-            Ok(report) => info!("{}", report.log_summary()),
-            Err(error) => {
-                eprintln!("DOCA initialization failure: {error}");
-                std::process::exit(1);
-            }
-        }
         let dev_pci_addr = match std::env::var("LINKERD2_PROXY_DOCA_DEV_PCI_ADDR") {
             Ok(addr) => addr,
             Err(error) => {
@@ -132,7 +125,7 @@ fn main() {
             eprintln!("DMESH_NUM_WORKERS exceeds CPUs allowed by process affinity");
             std::process::exit(EX_USAGE);
         }
-        match dmesh_doca::DmeshDoca::initialize_group(
+        match dmesh_doca::Worker::create_all(
             &dev_pci_addr,
             &rep_pci_addr,
             &server_name,
@@ -173,7 +166,8 @@ fn main() {
         // DMESH_SHARDED=1: shared-nothing worker threads. Each worker gets a
         // dedicated OS thread pinned to its own core running a current_thread
         // runtime that hosts the driver AND every flow it serves — no
-        // work-stealing, no cross-core task migration (mirrors dpu_worker.c).
+        // work-stealing, no cross-core task migration.
+        #[cfg(feature = "doca")]
         let dmesh_sharded = std::env::var_os("DMESH_SHARDED").is_some();
         #[cfg(feature = "doca")]
         let mut dmesh_acceptors = Vec::new();
@@ -245,12 +239,11 @@ fn main() {
         }
         #[cfg(feature = "doca")]
         for (i, driver, dmesh_rx, registrar) in dmesh_shards {
-            let worker_trace =
-                worker_trace::WorkerTrace::new(worker_scope, &worker_trace_parent)
-                    .unwrap_or_else(|error| {
-                        eprintln!("Worker {i} tracing initialization failed: {error}");
-                        std::process::exit(EX_USAGE);
-                    });
+            let worker_trace = worker_trace::WorkerTrace::new(worker_scope, &worker_trace_parent)
+                .unwrap_or_else(|error| {
+                    eprintln!("Worker {i} tracing initialization failed: {error}");
+                    std::process::exit(EX_USAGE);
+                });
             // This constructor creates the outer dmesh span now, before spawn.
             // It must capture the same subscriber used to poll it on the worker.
             let serve = {

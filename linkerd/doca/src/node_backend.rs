@@ -36,9 +36,6 @@ impl BackendIo {
             && self.live.load(std::sync::atomic::Ordering::Acquire)
             && self.thread == std::thread::current().id()
     }
-    pub fn route(&self) -> backend::Route {
-        self.route
-    }
 }
 impl Drop for BackendIo {
     fn drop(&mut self) {
@@ -62,17 +59,17 @@ pub async fn connect(binding: &Binding, timeout: Duration) -> io::Result<Backend
         return Err(lost());
     }
     tokio::time::timeout(timeout, async {
-        let available = backend::availability_on_worker(worker, address);
+        let mut changes = backend::changes(worker, address);
         loop {
             if !registration.is_active() {
                 return Err(lost());
             }
-            if let Some((route, _runtime)) = backend::endpoint_runtime(worker, address) {
+            if let Some(route) = backend::lease_route(worker, address) {
                 if !backend::route_registration_matches(address, route, &registration) {
                     backend::release_route(address, route);
                     return Err(lost());
                 }
-                if let Some(io) = backend::take_on_worker(worker, &address) {
+                if let Some(io) = backend::take(worker, &address) {
                     let result = BackendIo {
                         io: Some(io),
                         route,
@@ -90,8 +87,8 @@ pub async fn connect(binding: &Binding, timeout: Duration) -> io::Result<Backend
             }
             backend::request_connection(worker, address);
             tokio::select! {
-                _ = available.wait_live(), if !available.is_live() => {},
-                _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
         }
     })
@@ -194,10 +191,10 @@ mod tests {
         let connect = tokio::spawn(backend::on_worker(usize::from(worker), async move {
             super::connect(&b, Duration::from_secs(1)).await
         }));
-        assert_eq!(rx.recv().await, Some(address));
+        assert_eq!(rx.recv().await, Some("10.253.0.1:8080".parse().unwrap()));
         let owner = backend::new_owner();
         let (io, handle) = crate::dmesh_io_pair(address);
-        backend::publish_with_origin_on_worker(
+        backend::publish(
             owner,
             0,
             usize::from(worker),
@@ -206,11 +203,11 @@ mod tests {
             io,
         );
         let mut connected = connect.await.unwrap().unwrap();
-        handle.push_rx(b"new Host connection");
+        handle.push_bytes(b"new Host connection");
         let mut bytes = [0; 19];
         connected.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"new Host connection");
-        assert_eq!(connected.route().worker, usize::from(worker));
+        assert_eq!(connected.route.worker, usize::from(worker));
         binding.registration.revoke();
         assert!(connected.read(&mut bytes).await.is_err());
         backend::unpublish(owner, 0, &address);
@@ -229,7 +226,7 @@ mod tests {
         let owner = backend::new_owner();
         let (io, _) = crate::dmesh_io_pair(address);
         let new = binding(worker, address, 2);
-        backend::publish_with_origin_on_worker(
+        backend::publish(
             owner,
             0,
             usize::from(worker),

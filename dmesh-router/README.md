@@ -29,7 +29,7 @@ nginx (host library)  ◀──reverse DMA── │  hyper client        │
 A `DmeshEvent::ConnReady` carrying `is_backend` becomes a hyper *client* over
 that channel, registered under the flow's destination. Any other `ConnReady`
 becomes a hyper h2 *server*; each stream is routed to a registered channel.
-The host side is the DPUMesh host library; the router needs no C-side changes.
+The host side is the DPUMesh host library.
 
 ## Configuration (environment only)
 
@@ -37,7 +37,7 @@ The host side is the DPUMesh host library; the router needs no C-side changes.
 | --- | --- | --- |
 | `DMESH_ROUTER_DEV_PCI` | `03:00.1` | DOCA device on the DPU |
 | `DMESH_ROUTER_REP_PCI` | `94:00.1` | Representor of the host function |
-| `DMESH_ROUTER_SERVER` | `DPUMesh0` | Comch server name (`host_worker.c` dials `DPUMesh<idx % -d>`) |
+| `DMESH_ROUTER_SERVER` | `DPUMesh0` | Comch server name (the host's `DPUMESH_SERVER`) |
 | `DMESH_ROUTER_CORES` | `1` | 1 → current-thread scheduler; >1 → multi-thread |
 | `DMESH_ROUTER_BACKEND_PROTO` | `http1` | `http1` or `h2` — protocol spoken to the backend |
 | `DMESH_ROUTER_ROUTES` | *(empty)* | `authority=ip:port,...`; overrides the flow destination |
@@ -130,12 +130,6 @@ the DPUMesh host library: nginx under the preload façade with
 `DPUMESH_SERVICE` and `DPUMESH_PORT`, h2load under it with `DPUMESH_TARGETS`
 naming that service (DPUMesh `examples/README.md`, preload). The service's
 address is the routing key.
-
-The DPU process must be restarted between runs: tearing down a client
-connection currently segfaults the shared DOCA datapath (see CLAUDE.md
-gotchas), so `dmesh-router` exits when h2load disconnects.
-
-Latency probe in the datapath: `[dmesh-lat] DPU-internal` (driver, DPU side).
 
 ## Tests
 

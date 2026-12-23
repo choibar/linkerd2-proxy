@@ -270,8 +270,6 @@ pub(crate) struct NativeNodeDriver {
     id: usize,
     tasks: HashMap<(u32, u64), (AbortHandle, Arc<Wake>)>,
     wake: Arc<Notify>,
-    fixture: Option<AbortHandle>,
-    fixture_started: bool,
 }
 impl NativeNodeDriver {
     pub(crate) unsafe fn new(worker: *mut c_void, id: usize, wake: Arc<Notify>) -> Option<Self> {
@@ -284,18 +282,9 @@ impl NativeNodeDriver {
             id,
             tasks: HashMap::new(),
             wake,
-            fixture: None,
-            fixture_started: false,
         })
     }
     pub(crate) fn progress(&mut self) -> io::Result<()> {
-        if !self.fixture_started {
-            self.fixture_started = true;
-            if std::env::var("DPUMESH_NODE_POOL_FIXTURE").as_deref() == Ok("1") {
-                self.fixture =
-                    Some(tokio::spawn(crate::node_pool_fixture::run(self.id)).abort_handle());
-            }
-        }
         self.tasks.retain(|_, (task, wake)| {
             wake.wake();
             !task.is_finished()
@@ -360,9 +349,6 @@ impl Drop for NativeNodeDriver {
     fn drop(&mut self) {
         for (_, (task, wake)) in self.tasks.drain() {
             wake.alive.store(false, Ordering::Release);
-            task.abort();
-        }
-        if let Some(task) = self.fixture.take() {
             task.abort();
         }
         clients()

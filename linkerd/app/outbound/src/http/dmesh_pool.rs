@@ -205,9 +205,7 @@ where
                         if !dmesh_doca::backend::endpoint_enabled(address) {
                             break None;
                         }
-                        if let Some((route, _)) =
-                            dmesh_doca::backend::endpoint_runtime(worker, address)
-                        {
+                        if let Some(route) = dmesh_doca::backend::lease_route(worker, address) {
                             break Some(route);
                         }
                         if tokio::time::Instant::now() >= deadline {
@@ -470,7 +468,6 @@ mod tests {
             std::env::temp_dir().join(format!("dmesh-pool-test-{}.json", std::process::id()));
         std::fs::write(&file,r#"{"schema_version":2,"generation":1,"workers":1,"services":{"s":{"vip":"10.254.1.1","port":80,"discovery":"s.dmesh:80","endpoints":[{"id":"e","dma":"10.254.1.2:80","worker":0,"enabled":true}]}}}"#).unwrap();
         std::env::set_var("DMESH_ROUTES", &file);
-        std::env::set_var("DMESH_SHARD_ROUTES", "1");
         dmesh_doca::backend::init_routes().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let (ready, started) = std::sync::mpsc::channel();
@@ -492,7 +489,7 @@ mod tests {
         let address = "10.254.1.2:80".parse().unwrap();
         let token = dmesh_doca::backend::new_owner();
         let (io, _handle) = dmesh_doca::dmesh_io_pair(address);
-        dmesh_doca::backend::publish(token, 0, address, io);
+        dmesh_doca::backend::publish(token, 0, 0, address, None, io);
         let creates = Arc::new(AtomicUsize::new(0));
         let created = creates.clone();
         let began = Arc::new(tokio::sync::Notify::new());
@@ -570,7 +567,7 @@ mod tests {
             // Regression: a burst of worker/replica setup can exceed five seconds.
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
             let (io, handle) = dmesh_doca::dmesh_io_pair(address);
-            dmesh_doca::backend::publish_on_worker(token1, 0, 1, address, io);
+            dmesh_doca::backend::publish(token1, 0, 1, address, None, io);
             handle
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

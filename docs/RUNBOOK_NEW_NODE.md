@@ -9,8 +9,8 @@
 
 ## 1. 소스 받기 (양쪽 동일 커밋)
 ```bash
-git clone git@github.com:youngmin-kaist/DPUMesh.git && cd DPUMesh
-git submodule update --init --recursive      # linkerd2-proxy = 부모가 가리키는 SHA (브랜치 dpumesh)
+git clone git@github.com:choibar/DPUMesh.git && cd DPUMesh
+git submodule update --init --recursive      # linkerd2-proxy = 부모가 가리키는 SHA (브랜치 main)
 ```
 host에도 같은 클론을 두고(관례상 `~/bf-workspace`) 동일 커밋으로 맞춘다.
 
@@ -18,24 +18,22 @@ host에도 같은 클론을 두고(관례상 `~/bf-workspace`) 동일 커밋으�
 **DPU**
 ```bash
 cd src/transport && meson setup build && ninja -C build        # C 데이터패스 + dpacc(device/dpa_kernel.a)
-cd ../linkerd2-proxy && cargo build --release -p linkerd2-proxy   # doca 기본 feature; shim + src/transport archive link
+cd ../../linkerd2-proxy && RUSTFLAGS="--cfg tokio_unstable" cargo build --release -p linkerd2-proxy   # doca 기본 feature; src/transport archive link
 ```
-- 프록시는 `src/transport/build/libdmesh_{dpu,common,host}.a`와 `device/dpa_kernel.a`를 정적 링크 → ninja가 먼저.
+- 프록시는 `src/transport/build/`의 `libdmesh_dpu.a`, `peer/libdmesh_peer.a`, `device/dpa_kernel.a`를 정적 링크 → ninja가 먼저.
 - **cargo 출력에서 `Finished`를 눈으로 확인**할 것. C 헤더 불일치 등으로 조용히 실패하면 옛
   바이너리로 측정하게 됨(실제로 두 라운드를 날린 함정). `ls -l target/release/linkerd2-proxy` 시각 확인.
 
 **host**
 ```bash
-cd ~/bf-workspace/src/transport && meson setup build && ninja -C build   # transport archives
-cd ../../apps/dma_bench && meson setup build && ninja -C build           # dpumesh_host + dpumesh_v0_host(브리지); make lib 먼저
-cd ../dmeshgo/hostlib && meson setup build && ninja -C build             # libdmesh_hostlib.so
+cd ~/bf-workspace && make lib                                             # libdpumesh, preload shim
+cd apps/dma_bench && meson setup build && ninja -C build                  # dpumesh_host
 ```
-dmeshgo(Go)는 cgo로 `${SRCDIR}/hostlib/build/libdmesh_hostlib.so`를 rpath로 찾는다 → 리포 배치를 바꾸지 말 것.
 
 ## 3. 머신별 설정
 - 프록시: `linkerd2-proxy/scripts/dev-proxy-env.sh`가 `LINKERD2_PROXY_DOCA_DEV_PCI_ADDR`(`03:00.1`),
   `LINKERD2_PROXY_DOCA_REP_PCI_ADDR`(`94:00.1`) 등을 export — 새 노드 PCI로 수정.
-- host 라이브러리: `DMESH_PCI_ADDR`(기본 `94:00.1`) = host PF. 리버스 DPA는 `DMESH_REV_PCI`(브리지만 사용).
+- host 라이브러리: `DPUMESH_PCI_ADDR`로 host PF를 지정한다(기본값 없음, rapids4는 `94:00.1`).
 - 하네스 스크립트(`scripts/*.sh`)에 host IP `192.168.100.1`, 경로 `~/bf-workspace`, `~/hotelres-dmesh`가
   하드코딩 → sed로 치환.
 - `pkill` 패턴 함정: 러너 cmdline에 타깃 문자열이 들어가면 자기 자신을 죽인다(exit 144). 스크립트는
@@ -65,7 +63,7 @@ cd ~/hotelres-dmesh && patch -p1 < <DPUMesh>/dmeshgo/dsb-integration.patch
 
 ## 6. 알려진 제약
 - 채널은 1회용: 프로세스가 죽거나 gRPC가 재다이얼하면 그 엣지는 wedge(재연결 abort). 장수 연결 전제.
-- DPA 슬롯 워커당 16(`DPA_THREAD_POOL_SIZE`/`DMESH_MAX_CONNECTIONS`/`MAX_CONNS` 세 곳 동기).
+- 연결은 워커당 64개(`DMESH_MAX_CONNECTIONS`), host 프로세스는 프록시당 128개까지(프로세스마다 DPA thread 하나).
 - 두 host 프로세스가 같은 host DPA를 못 씀(flexio 프로세스당 1 함수) — 브리지만 해당, dmeshgo는 무관.
 
 ## 7. 노드별 값 (확인된 것)
